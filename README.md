@@ -2,6 +2,8 @@
 
 > 2026-11-16 00:45 首发。目标：**摆脱对闭源停更 SnowLuma 2.4.2 的依赖**，自建协议端。
 > 蓝图与逆向依据：`dsh-qq-collector/docs/SNOWLUMA-REWRITE.md`
+>
+> **完整说明（架构 / 协议 / 构建 / 部署 / 排障 / 版本迁移）：[`docs/SnowLuma-v2-说明.md`](docs/SnowLuma-v2-说明.md)**
 
 ## 本版本包含什么
 

@@ -1,23 +1,21 @@
-/* qq_hook_v2 —— SnowLuma 重写版 hook DLL（v2.4.3 基础 + v2.5 / v2.5.1）
+/* qq_hook_v2 —— SnowLuma v2 hook DLL（生产版本 v2.5.9）
  *
- * v2.5.1（2026-12-13 晚）：
- *   1. recv 管道改 DUPLEX + PeekNamedPipe 断线检测：客户端断开后重建实例（可复用），
- *      修复「单实例被残留连接永久占死」（12-13 mojov2.recv BUSY 的根因）
- *   2. SSO 发包观测推流：Dr0 命中 SendSSORequestInternal 入口时解析 cmd/body，
- *      拷入无锁环形槽，由 obs_push_thread 推 op6（flags bit1=OBS_SEND）到 recv；
- *      无 recv 客户端时不推。VEH 内零分配，避免被中断线程持堆锁时死锁。
+ * 在 QQ 主进程内提供：
+ *   1. 双命名管道服务器：\\.\pipe\mojo.<pid>.control / .recv（对齐官方 mojo 命名）
+ *   2. QPS1 帧协议（与 index.mjs FrameReader 字节级兼容，见 pipe_protocol.h）
+ *   3. op 分发：op2 请求 → ack(3) → 真实 SSO 转发 → op4 回包 / op5 错误
+ *   4. SSO 收发 hook：
+ *      - recv：MSF recv 函数入口，入站包推 op6（flags=0x8 RECV_PATH）
+ *      - send：SSO 发包目标 MinHook，抓 this + 推发包观测 op6（flags=0x2 OBS_SEND）
+ *   5. this 捕获：MSF+0x130/+0x138 双路径互校，回退结构签名扫描；发包入参刷新
+ *   6. 版本自检（vercheck_log）：运行期 hook RVA 写 crash-guard.log；
+ *      发包入口未命中特征时拒绝盲挂（宁可不挂，也不把 QQ 打崩）
+ *   7. 注入健康校验（health_mark）：recv+send 均就绪才置
+ *      Local\SnowLumaV2Health_<pid>，供注入器判定 PASS/FAIL/UNKNOWN
  *
- * v2.4.3 范围（今晚交付）：
- *   1. DllMain + 主线程骨架（对齐官方 FUN_1800010a0 的线程模型）
- *   2. 双命名管道服务器：\\.\pipe\mojo.<pid>.control / .recv
- *      （对齐官方 mojo 命名，JS 侧 QqHookClient 无需改就能连）
- *   3. QPS1 帧协议完整实现（收帧/发帧，与 index.mjs FrameReader 字节级兼容）
- *   4. op 分发框架 + echo 能力：op:2 请求原样回包（error=0），供 JS 侧联调
- *
- * v2.4.4 计划：
- *   - hook SSO 收发（定位 wrapper.node 内部函数，RtlLookupFunctionEntry + .pdata 路线）
- *   - 手动映射器（替换注入器的 LoadLibrary 路线）
- *   - unloadModuleManualAsync 完整实现
+ * 已知短板：uin 仍读 D:\SnowLuma-v2\test\uin.txt（9.9.38 的单例 getter 已不可用）。
+ * 卸载：导出 snowluma_prepare_unload_v1（RVA 0x52F0）置 g_running=0，
+ *       配合注入器的 DETACH + VirtualFreeEx（见 docs/SnowLuma-v2-说明.md §5.4）。
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
