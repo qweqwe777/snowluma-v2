@@ -1,0 +1,35 @@
+# ---- 构建产物（不入库，用 build.cmd 重编）----
+*.dll
+*.exe
+*.node
+*.lib
+*.a
+*.obj
+*.o
+*.pdb
+*.ilk
+
+# ---- 运行期数据 / 日志 / 转储 ----
+*.log
+*.log.old-*
+*.bin
+*.db
+*.db-wal
+*.db-shm
+sl2test-*
+unload-debug.log
+
+# ---- 历史备份（本地保留，不入库）----
+*.bak-*
+*.old-*
+*.bak
+
+# ---- 账号等本机私有信息 ----
+test/uin.txt
+test/official-base.txt
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

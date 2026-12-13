@@ -1,0 +1,552 @@
+# SnowLuma v2 端到端验证结果（2026-12-13 晚）
+
+> 整理时间：2026-12-13 17:09，**更新至 20:15（正式切换 + 版本迁移工具链 + v2.4.4 手动映射注入器上线）**
+> 本文是《交接文档-2026-12-13.md》§8 的续做结果。第一轮打通「发包业务 + op6 回包推流」；
+> 第二轮完成 §五 全部剩余工作：**recv 断线修复、op6 发包观测、真正的 SSO 收包路径接入 op6、this 确定性捕获**，
+> 并**修正第一轮关于 `0x710ae8` 的错误结论**。最终三合一验证 `ALL_OK`。
+> 不依赖聊天记录即可读懂；环境背景、踩坑清单、恢复 SOP 见原交接文档。
+
+---
+
+## 一、结论（先看这里）
+
+| 环节 | 第一轮 | 现在（第二轮收尾） |
+|---|---|---|
+| 发包业务 op2→op3→op4 | ✅ 391B 真实回包 | ✅ 回归通过（rid=45057，status=0，391B） |
+| op6 回包推流（flags=0） | ✅ 与 op4 逐字节一致 | ✅ 一致 |
+| **op6 收包路径推流（flags bit3）** | ❌ 未接入 | ✅ **真实入站包：MsgPush / Heartbeat.Alive / SsoGetConfig…** |
+| **op6 发包观测推流（flags bit1）** | ❌ 超时 | ✅ **自发请求的发包帧被观测到** |
+| **recv 断线复用** | ❌ 连一次即占死 | ✅ **RECV_REUSE_OK，单实例可反复重连** |
+| **this 捕获** | ⏳ 等自然流量 30s–2.5min | ✅ **确定性：收包首包即捕获，零等待** |
+| LOGIN（op7） | ✅ flags=4 | ✅ uin=173****179 |
+| 生产采集 | ✅ 持续增长 | ✅ 451,456 → **451,892** 条，未断 |
+| QQ 进程 | PID 25376 存活 | ✅ 全程存活，**未重启，官方 native 文件未动** |
+
+**核心目标达成**：v2 现在能把「SSO 真正收到的包」（服务器主动下推 + 请求回包）主动推给 JS，
+不再局限于「v2 自己发出的请求的回包」。this 捕获也从「抽奖等流量」变成「收包首包确定性发现」。
+
+**2026-12-13 20:15 追加**：v2.4.4 上线——注入器改为**手动映射**（目标进程 PEB 模块链里查不到 hook DLL），
+`unloadModuleManualAsync` 真正实现。生产实测 `PASS [manual-map] recv+send hook 均已就绪`、
+`MODULE_IN_PEB=0`、`groups=49/49 members=43219 failed=0`。细节见 §十五。
+
+---
+
+## 二、对第一轮结论的修正（重要）
+
+1. **`wrapper+0x710ae8` 不是收包路径**。第一轮 §五.1 称官方采集走 0x710ae8、下一步在该 hook 里解析 cmd/body——**错误**。
+   `hook-params.log` 证明该函数在 9.9.38 **从未被调用**（零 dump）。它只是早期探针挂的观测点。
+   **真正的 SSO 收包分发函数 = `wrapper+0x1CA6BF8`**（字符串锚点 + 反汇编确证，见 §三）。
+2. **第一轮 §五.2「不能靠自发请求捕获 this、只能等 QQ 本体流量」已被解决**。
+   改为从收包函数的 MSF 对象图确定性发现 this（见 §四），新实例注入后**首包即捕获**，op2 不再有空窗期。
+3. 9.9.33 的投递 thunk `0x4EA352` 字节特征在 9.9.38 零命中；probe3 当年抓的本就是发包侧数据（来自旧 QQ PID 11652）。这些是已验证死路，勿重试。
+
+---
+
+## 三、收包路径接入 op6（核心成果）
+
+### 3.1 版本无关定位法
+
+```
+.rdata 找字符串 "MSF recv seq:"
+  → .text 扫 48 8D (modrm & 0xC7 == 0x05) 的 lea，指向该串
+  → .pdata（12B/项 begin,end）二分定位函数起始
+```
+
+实测：lea 指令在 `0x1CA6CA1`，函数体 `[0x1CA6BF8, 0x1CA7084)`。
+函数体含 `"MSF recv seq:{} cmd:{} data_size:{}, error_code:{}"`、`"DidRecvResponseData"`，确证为 SSO 收包分发函数。
+（`wrapper+0x77EEFC` 只是 SessionInit，非收包。）
+
+### 3.2 参数布局（objdump 反汇编定案，原始依据 `test\recv_func_disasm.txt`）
+
+签名 8 参透传 `uint64_t fn(u64×8)`，关键三参：
+
+- `rcx` = this（MSFService，本进程 `0x211f136e9c0`）
+- `rdx` = &taskPtr，**`task = *(uint64_t*)rdx`**：
+  - `task+0x00` = uin（libc++ std::string）
+  - `task+0x18` = **seq（u64）**
+  - `task+0x20` = **cmd（libc++ std::string）**：byte0&1=1 → 长串 {len@+8, ptr@+0x10}；否则 inline len=byte0>>1、字符@+1
+  - `task+0x38` = **bodySpan 指针**：`begin=*(span)`、`end=*(span+8)`、size=end-begin
+- `r8d` = **error_code**（正常 0）
+- `*(rdx)==0` 走 "recv data error" 分支（hook 里已 guard）
+
+> 第一轮探针找 cmd 失败的原因：扫错了对象（扫 `a2+0x10`，正确是 `[a2]+0x20`）。反汇编一锤定音。
+
+### 3.3 官方采集机制（不触碰）
+
+收包函数遍历 `this+0x178` / `this+0x160` 两个监听者列表，调用 vtable 回调——**官方 DLL 就是把自己注册进这些列表来收包的**。
+v2 只在函数入口 MinHook 观测、解析、`rq_push`，**永远透传原函数，不改动官方注册**。多实例链式 hook 已实证安全。
+
+### 3.4 实现与证据
+
+`my_msf_recv`（MinHook 8 参透传）→ `rq_push(OP_PACKET, seq, error_code, cmd, uin, body, len, QPS1_FLAG_RECV_PATH=0x8)`。
+真实入站帧（v5_verify.js 输出）：
+
+```
+[recvpath] seq=2506226027 status=0 cmd=trpc.msg.olpush.OlPushService.MsgPush        bodyLen=390
+[recvpath] seq=233644     status=0 cmd=Heartbeat.Alive                               bodyLen=4
+[recvpath] seq=233645     status=0 cmd=...ConfigDistributionSvr.SsoGetNoLoginConfig  bodyLen=38
+[recvpath] seq=233646     status=0 cmd=...ConfigDistributionSvr.SsoGetConfig         bodyLen=38
+```
+
+seq 语义实证：**服务器下推 = 随机 u32**（如 2506226027），**客户端请求 = 递增**（233644→233647）。cmd/uin/body 全部正确。
+
+---
+
+## 四、this 确定性捕获（解决等待期）
+
+### 4.1 旧 Dr0+VEH 为什么不可靠
+
+QQ 的 SSO 发送多在**毫秒级短命线程**上；`sso_watcher` 1.5s 周期武装 Dr0 赶不上这些线程 →
+this 抓不到、发包观测两次超时（60s/300s）。**不是没有发送，是 Dr0 抓不住。**
+
+### 4.2 新方法一（主）：MSF 对象图动态发现
+
+收包函数的 `this`（MSFService）持有 SSO sender。实测 9.9.38：
+
+```
+MSF+0x130 → 子对象+0x58 == sender(0x211f1880000)
+MSF+0x138 → 子对象+0x70 == sender(0x211f1880000)   （冗余路径）
+```
+
+**不硬编码偏移**：`discover_sso_this()` 扫 MSF 直接字段（0..0x200）及一级子对象（0..0x100），
+用 sender 结构签名识别——`[0]`=堆指针（非 wrapper 内 vtable）、`[1..4]` 多为 wrapper 代码指针（≥3 个）。
+收包首包即命中：
+
+```
+[5486484] recvhook: this=211f1880000 via MSF+0x130->+0x58
+```
+
+### 4.3 新方法二（冗余 + 观测）：发包目标 MinHook
+
+在 `SendSSORequestInternal`（`wrapper+0x7816B0`，44 字节签名定位，版本无关）入口挂 MinHook：
+detour 的 `rcx`=this 直接捕获（覆盖**所有线程**，替代 Dr0 抽奖），`rdx`=&cmd_desc / `r8`=&body_ref 复用 `obs_capture` 做发包观测。
+签名实证 `void fn(this, desc, &bref, 1ULL, state)`，永远透传。
+
+```
+[5512109] sendhook: this captured = 211f1880000
+```
+
+三实例 Dr0 捕获 + MSF 对象图 + 发包 hook **互证同一值 `0x211f1880000`**。
+
+---
+
+## 五、recv 断线修复
+
+`recv_thread` 改 `PIPE_ACCESS_DUPLEX` + `PeekNamedPipe` 断线检测 + `g_recvConnected` 标志，客户端断开即重建管道。
+证据：`RECV_REUSE_OK`（连接→LOGIN→断开→重连→LOGIN）。**mojov4 起单实例管道可复用**，摆脱「一次验证消耗一个前缀」。
+
+---
+
+## 六、op6 发包观测推流
+
+发包目标 MinHook detour 读 cmd_desc/body_ref → `obs_capture`（**静态环形槽 16×64KB，零分配**，
+避免在被中断线程上 malloc 死锁）→ `obs_push_thread` 20ms 消费 → `rq_push(OP_PACKET,…,QPS1_FLAG_OBS_SEND=0x2)`。
+
+**JS 侧按 flags 区分三种 op6**：
+
+| flags | 含义 | body | value0 |
+|---|---|---|---|
+| `0` | v2 自发请求的回包 | 回包体 | rid（v2 请求号） |
+| `0x2` bit1 | 观测到的 SSO 发包 | **请求体** | 内部观测序号 |
+| `0x8` bit3 | 收包路径入站包 | 收包体 | **真实 SSO seq** |
+
+自发请求的回包会同时出现 flags=0 与 flags=8 两帧（按 seq 去重）；flags=2 是对应的发包观测。
+
+---
+
+## 七、完整验证（mojov7，`test\v5_verify.js` → ALL_OK）
+
+```
+[phase1] RECV_REUSE_OK
+[phase2] RECV_PUSH_OK（3 帧入站：MsgPush | Heartbeat.Alive | SsoGetNoLoginConfig）
+[phase3] [ctrl] op4 rid=45057 status=0 bodyLen=391
+         [result] 回包 op6: seq=45057 flags=0 body一致=true
+         [result] 观测发包帧(op6 flags bit1, cmd 匹配)=true
+ALL_OK
+```
+
+收尾核对：QQ 25376 存活（WS 433MB）；node 16500 存活；DB 451,892 条持续增长；mojov7 control/.recv 管道在。
+
+---
+
+## 八、当前进程状态（下次接手先核对）
+
+> ⚠️ 本节记录的是**第二轮验证期**（QQ 25376 动态注入）的状态，已被 §十二 的正式切换覆盖。
+> 现在生产环境是：QQ 主进程 **24356**，v2 通过生产 native 在启动时自动注入，**没有** mojov5/6/7 与探针链。
+
+QQ PID 25376 里挂着多个动态注入 DLL（**重启 QQ 即消失；生产 native 文件未动**）。当前全功能实例 = **mojov7**。
+
+- v2 系列：qq_hook_v2.dll(mojo, 建 pipe 失败) / v2ctl(mojov2) / v3ctl(mojov3) / v4ctl(mojov4) / v5ctl / v6ctl / **v7ctl(mojov7, 推荐)**
+- 调研探针（只读/透传，hook 仍活跃）：recv_hookscan1-3、recv_watch1-4、recv_this_probe
+- 官方 snowluma-win32-x64.dll + slr*.tmp
+
+> 注意：收包函数 `0x1CA6BF8` 目前链式挂了 8 个 hook（watch1-4 + this_probe + mojov5/6/7），
+> 发包目标挂了 3 个（mojov5/6/7）。**全部只读观测后透传，无副作用**，QQ 全程稳定。
+> 这些探针完成使命后可在下次 QQ 重启时自然清除；本轮**不做卸载**（卸载有扰动风险，且用户要求不重启 QQ）。
+
+---
+
+## 九、剩余工作（用户决策项 / 后续）
+
+1. ~~**正式切换（交接 §8.3）仍未做**~~ → **已于 2026-12-13 18:37 完成并验收通过，见 §十二**（替换生产 native `.node`+`.dll`，QQ 24356 存活、采集持续增长）。
+2. **uin 检测仍走 `test\uin.txt`**（9.9.38 的 `0x761094` 不是单例 getter，调用即崩）；多账号需重新定位 getter。
+3. ~~**版本迁移**：收包定位（字符串锚点）与发包定位（签名+RVA 回退）均版本无关；MSF→sender 用结构签名动态扫描，不依赖固定偏移。换 QQ 版本后建议重跑 v5_verify.js 回归。~~
+   → **已于 2026-12-13 18:53 落地为可机器验证的迁移流程，见 §十三**（离线定位器 + 一条命令自检 + 运行期 VERCHECK 留痕 + 发包盲挂保护）。
+
+---
+
+## 十、复现命令
+
+编译（PowerShell 直接跑，勿进 Git Bash 跑 build.cmd；换前缀只改 `-DPIPE_PREFIX` 和输出名）：
+
+```powershell
+& "D:\toolchains\w64devkit\w64devkit\bin\gcc.exe" -shared -O2 `
+  -I "D:/SnowLuma-v2/native/hook_dll" `
+  -I "D:/toolchains/minhook/minhook-master/include" `
+  -DPIPE_PREFIX=mojov7 `
+  -o "D:/SnowLuma-v2/native/hook_dll/qq_hook_v2_v7ctl.dll" `
+  "D:/SnowLuma-v2/native/hook_dll/qq_hook_v2.c" `
+  "D:/toolchains/minhook/minhook-master/build/libMinHook.a" -static-libgcc
+```
+
+注入 + 三合一验证（node 用 `D:\SnowLuma\app\node.exe`）：
+
+```powershell
+& "D:\SnowLuma\app\node.exe" "D:\SnowLuma-v2\test\inject_probe.js" 25376 "D:\SnowLuma-v2\native\hook_dll\qq_hook_v2_v7ctl.dll"
+& "D:\SnowLuma\app\node.exe" "D:\SnowLuma-v2\test\v5_verify.js" 25376 mojov7
+```
+
+判定输出：`RECV_REUSE_OK` → `RECV_PUSH_OK` → `ALL_OK`。万一崩了按交接文档 §8.4 恢复 SOP 处理。
+
+---
+
+## 十一、本轮新增 / 修改文件
+
+**源码（已改，备份在旁）**
+- `native\hook_dll\qq_hook_v2.c` —— v2.5.4：recv DUPLEX 断线重建、收包 hook `my_msf_recv`+`locate_msf_recv`、
+  this 动态发现 `discover_sso_this`、发包目标 hook `my_send_target`+`send_hook_init`、obs 环形推流。
+  备份 `qq_hook_v2.c.bak-20261213-1715`
+  **v2.5.7/2.5.8/2.5.9 追加**：sender 双拓扑互校 + 放宽判据、this 有界等待 2s、发包入口未命中时拒绝盲挂 RVA、`VERCHECK` 自检留痕、`health_mark` 健康事件。
+- **`native\injector.c`** —— v2.5.9：注入后等 `Local\SnowLumaV2Health_<pid>` 事件判定健康，结果写 `test\injector-health.log`（PASS/FAIL/UNKNOWN），失败时给出回滚指引。
+- `native\hook_dll\pipe_protocol.h` —— 新增 `QPS1_FLAG_OBS_SEND 0x2`、`QPS1_FLAG_RECV_PATH 0x8`。备份同名 .bak
+
+**编译产物**：`qq_hook_v2_v5ctl.dll`(166,591B) / `v6ctl.dll` / **`v7ctl.dll`（当前推荐）**
+
+**测试 / 调研**
+- `test\v5_verify.js` —— 三合一验证脚本（recv 复用 + 收包推流 + 发包观测 + 回归）
+- `native\hook_dll\recv_this_probe.c/.dll` + `test\recv-this-probe.log` —— MSF 对象图探针（发现 sender 偏移）
+- `test\recv_func_disasm.txt` —— 收包函数反汇编全文（参数布局原始依据）
+- `test\scan_wrapper_recv*.py` / `identify_funcs.py` —— 离线定位脚本
+- `native\hook_dll\recv_watch1-4.c/.dll` + `test\recv-watch*.log` —— 收包观测探针链
+- `test\op6_verify.js` / `ssopipe_test.js` / `recv_obs_verify.js` —— 第一轮脚本（保留）
+- **`test\locate_targets.py`**（新，§十三）—— 离线定位 recv/send 两个 RVA，纯读 wrapper.node
+- **`test\version_selfcheck.ps1`**（新，§十三）—— 离线定位 ↔ 运行期 hook 地址一键对账
+- **`test\injector-health.log`**（新，§十四）—— 每次注入的健康结论（PASS/FAIL/UNKNOWN），`version_selfcheck` 会读最后一行
+
+> 一句话：**§五 剩余工作全部走完——收包路径接进 op6 了，this 不用等了，recv 能复用了，发包也能观测了，三合一 ALL_OK。**
+
+---
+
+## 十二、正式切换（生产，2026-12-13 18:17–18:37 完成）
+
+> §8.3 「正式切换」已获用户拍板并执行完毕。本节是执行记录；§八/§九 中"生产 native 未动""切换未做"的表述已被本节覆盖。
+
+### 12.1 切换方案
+
+不存在"官方 DLL 不建 pipe"这一步——真正需要的是**用 v2 自己顶掉官方 native**，让 SnowLuma 每次启动就把 v2 注入器 + v2 hook DLL 装进 QQ 主进程：
+
+- `D:\SnowLuma\app\native\snowluma-win32-x64.node` ← v2 注入器（`native\injector.c` 编出，89,960B）
+- `D:\SnowLuma\app\native\snowluma-win32-x64.dll` ← v2 生产 hook（`-DPIPE_PREFIX=mojo`，169,149B，管道名 `mojo.<pid>.control/.recv`）
+
+JS 流程是 `getAllMainProcessAsync` 列主进程 → `loadModuleManualAsync(pid, snowluma-win32-x64.dll)` 注入，所以换掉这两个文件即完成切换，**无需命令行注入、无需人工介入**，重启 QQ / 重启 SnowLuma 都不需要再补一步。
+
+注入器原逻辑"只注入已有 `mojo.<pid>.control` 管道的 QQ"，在干净启动的新 QQ 上会死循环（无管道→不注入→无管道）。已改为"有管道 **或** 父进程名不是 `QQ.exe`"判定主进程（渲染/GPU 子进程父为主 QQ，主 QQ 父为 explorer 类）。
+
+### 12.2 部署时踩的三个坑（都已在生产版本里修掉）
+
+| # | 现象 | 原因 | 处理 |
+|---|---|---|---|
+| 1 | `Copy-Item` 报 "being used by another process" | `.dll` 被 QQ 以该路径直接 `LoadLibrary` 映射、`.node` 被 node 映射 | 先 `Move-Item` 改名（Windows 允许重命名已映射文件）再写新文件；旧文件留 `*.old-18xx` |
+| 2 | kill node 后又被拉起 | 守护链 `start-hidden.vbs → launch.cmd → node` | 先杀 `cmd.exe`（launch.cmd）再杀 node |
+| 3 | JS 报 `bad frame header`、握手 60s 超时 | 协议层不兼容 | 见 12.3 |
+
+### 12.3 协议层三处硬伤（切换的真正难点）
+
+1. **magic 必须与官方一致**。JS 的 FrameReader 硬校验 `magic === 827344977`（`0x31504851`）、`version === 1`。v2 原来用 `0x31535051`（只有自家脚本认），JS 直接判坏帧。已改 `QPS1_MAGIC = 0x31504851u`；顺带把 `test\*.js` 里的旧常量全部同步（11 个脚本，`node --check` 通过）。
+2. **hello 必须服务器主动推**。JS 的 `waitForHello` 只等服务端 hello（`hello.msg`→pipeName、`hello.value0`→pid），自己不会先发。原 `control_thread` 只在收到 op1 才回 hello → 60s 超时。已改为**连入即主动发 HELLO + LOGIN**。
+3. **LOGIN 的 msg 不能放文案**。`applyLoginStateFrame` 用 `frame.msg || value0` 当 uin，还要过 `isRealUin`。原来 `msg="logged-in"` → uin 变字符串 `"logged-in"` → `Login readiness rejected: reason=invalid_account_identity`，采集不启动。已改为 **msg 留空、uin 走 value0**（3 处 LOGIN 帧全改）。
+
+### 12.4 切换后又修的 this 捕获（发包前置条件）
+
+生产会话里 `discover_sso_this` 一直抓不到 this（日志 `sso: 还没抓到 this`），发包全部失败。原因是判据写死了旧版本形态：要求 sender 的 `[0]` 是堆上 vtable 副本。9.9.38 实测 `[0]` 就是 wrapper 内的 vtable，于是候选被自己的规则否掉。
+
+现判据（v2.5.7）：
+- **首选**：`MSF+0x130 → 子对象+0x58` 与 `MSF+0x138 → 子对象+0x70` 必须指向同一个对象，双路径互相校验后采用；
+- **回退**：签名扫描（对象本身在堆 + `[1..4]` 至少两个 wrapper 代码指针）；
+- 发包 MinHook 里以真实入参刷新 this（兼顾 MSF 对象重连重建）；
+- `v2_sso_send` 在 this 未就绪时**有界等待最多 2s**（不再让启动期首批请求整批报错）。
+
+实测：注入后 **+1.1s 首包即捕获**，`recvhook: this=... via MSF+0x130->+0x58 & +0x138->+0x70`。
+
+### 12.5 验收结果（当前生产）
+
+| 项 | 结果 |
+|---|---|
+| QQ 主进程 | **PID 24356**（父进程非 QQ.exe），子进程 1704/3460/13056，全程存活 |
+| 握手 | control + recv 双管道 `socket_connected` → `hello_received` |
+| 登录 | `uin=173****179`，**无** `Login readiness rejected` |
+| rkey / 系统表情预热 | `rkeys loaded count=2`；启动期 `outcome=failed` **0 条** |
+| 群/成员预热 | `groups=49/49 members=43219 failed=0` |
+| 采集 | `messages` **452,485 → 452,721**（18:37 起持续增长，2 分钟 +50 条） |
+| 回包 | 发包业务正常（`sso: sent rid=1..n`，`SsoGetGroupMsg` 等拿到 391B 级真实回包） |
+| 注入器健康校验 | `injector-health.log` 记录 **PASS**（recv+send 均就绪） |
+
+部署文件（当前生产）：
+
+```
+D:\SnowLuma\app\native\snowluma-win32-x64.node   93,141B   v2.5.9 注入器（含健康校验）
+D:\SnowLuma\app\native\snowluma-win32-x64.dll   170,764B   v2.5.9 hook（含 VERCHECK + health 事件）
+```
+
+> v2.5.9 追加：注入器健康校验。DLL 只有 recv+send 两个 hook 都装上才置位 `Local\SnowLumaV2Health_<pid>`，
+> 注入器等 10 秒读结果并写 `test\injector-health.log`（PASS / FAIL / UNKNOWN）。实测一次新 QQ 注入：
+> `2026-12-13 19:04:11 PID=26100 PASS recv+send hook 均已就绪`。
+
+### 12.6 回滚（一条命令级别）
+
+```powershell
+# 1) 停服务（顺序不能反：先 cmd 后 node）
+Get-CimInstance Win32_Process -Filter "Name='node.exe'" | ? { $_.CommandLine -like '*SnowLuma*' } | Stop-Process -Force
+Get-CimInstance Win32_Process -Filter "Name='cmd.exe'"  | ? { $_.CommandLine -like '*launch.cmd*' }    | Stop-Process -Force
+
+# 2) 还原官方 native（备份目录里有原 .node + .dll）
+Move-Item "D:\SnowLuma\app\native\snowluma-win32-x64.dll"  "D:\SnowLuma\app\native\snowluma-win32-x64.dll.v2bak"  -Force
+Move-Item "D:\SnowLuma\app\native\snowluma-win32-x64.node" "D:\SnowLuma\app\native\snowluma-win32-x64.node.v2bak" -Force
+Copy-Item "D:\SnowLuma-v2\native\pre-v2switch-20261213-181940\snowluma-win32-x64.node" "D:\SnowLuma\app\native\" -Force
+Copy-Item "D:\SnowLuma-v2\native\pre-v2switch-20261213-181940\snowluma-win32-x64.dll"  "D:\SnowLuma\app\native\" -Force
+
+# 3) 重启 QQ + 服务
+Stop-Process -Name QQ -Force; Start-Process "D:\233-offload\qq937-full\Files\QQ.exe"
+Start-Process explorer.exe '"D:\SnowLuma\start-hidden.vbs"'
+```
+
+`test\rollback-to-official.ps1` 只恢复 `.dll`，**`.node` 也要一起还原**，否则新注入器还会去注入官方 DLL。
+
+### 12.7 已知遗留
+
+1. 新起的 QQ 进程里仍找不到 `slr*.tmp` 模块（`sso: 没找到 slr*.tmp`），回包走 v2 自带 ctx（`v2_own_handler`），实测 391B 回包正常；若后续 QQ 版本改动需重跑 `v6_verify.js`。
+2. `native\*.dll.old-18xx` 共 9 份中间版本（每份 ~169KB）只是备份，可随时删；`pre-v2switch-20261213-181940\` 与 `official-node-backup\` 必须留。
+3. 生产期间**不要**跑 `v5_verify.js`/`v6_verify.js`——它们会抢占同一个 `recv` 管道、与 JS 抢数据。生产验收只看 `snowluma.log` + DB 增长 + `crash-guard.log`。
+
+---
+
+## 十三、版本迁移（自检工具链，已落地）
+
+### 13.1 一句话
+
+换 QQ 版本后**不用再人工找地址**：先跑离线定位器，两条 RVA 都能找出来 → 直接沿用同一个 DLL；找不到就是定位规则要更新，此时生产 DLL 会**拒绝盲挂**而不是把别的函数当发包入口崩掉。
+
+### 13.2 三条定位链的版本相关性
+
+| 目标 | 定位方式 | 是否依赖固定偏移 | 换版本失效时表现 |
+|---|---|---|---|
+| 收包函数（MSF recv） | `.rdata` 字符串 `"MSF recv seq:"` → `.text` 里唯一的 `lea reg,[rip+disp]` 引用 → `.pdata` 二分求函数起始 | **否** | `recvhook: locate failed`，不注入、不影响 QQ |
+| 发包函数（SendSSORequestInternal） | 44 字节 prologue 特征 `55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC F8 01 …` | **否**（特征优先）；`0x7816B0` 只在特征未命中时作为候选，且**必须先通过入口字节校验** | 校验不过 → `发包入口定位失败`，只停发包，采集照常 |
+| MSF → sender(this) | 首选 `MSF+0x130→+0x58` 与 `MSF+0x138→+0x70` 双路径互相校验；回退时全量扫 MSF 0x0–0x200 + 一级子对象，用「对象在堆 + [1..4] 至少两个 wrapper 代码指针」结构签名识别 | **快速路径有固定偏移，但有等价的结构化回退** | 两条都不中 → `this=0`，发包等待 2s 后报错，采集不受影响 |
+
+`slr*.tmp + 0x1590`（官方回包 ctx）仍带固定偏移，但它只是"混合模式"的优化项：新进程里常找不到该模块，走自带 ctx 已验证可用（391B 回包正常），所以不构成迁移阻塞。
+
+### 13.3 工具一：离线定位器（纯读文件，3 秒）
+
+```powershell
+python D:\SnowLuma-v2\test\locate_targets.py
+# 可选：指定别的 wrapper.node
+python D:\SnowLuma-v2\test\locate_targets.py "D:\...\resources\app\wrapper.node"
+```
+
+当前 9.9.38-55173 实测输出（可作为基线）：
+
+```
+image size   : 0x77D5000
+build stamp  : 0x6B0D3F31
+[recv] marker rva : 0x489C574
+[recv] xref sites  : 0x1CA6CA1
+[recv] function rva: 0x1CA6BF8  prologue=5541574156415541545657534881ec28
+[send] sig hits    : 1 0x7816B0
+结论：recv=OK send=OK
+```
+
+新版本跑出来只要 `recv=OK send=OK`，**同一个 DLL 直接能用**（注入代码里没有任何"只能用 9.9.38"的硬编码）。
+
+### 13.4 工具二：一条命令自检（离线 ↔ 运行期对账）
+
+```powershell
+pwsh -NoProfile -File D:\SnowLuma-v2\test\version_selfcheck.ps1
+```
+
+它做三件事：离线算 RVA → 取 QQ 主进程里 `wrapper.node` 基址算出期望绝对地址 → 与 `crash-guard.log` 里真实装上的 `recvhook/sendhook target` 比对。当前结果：
+
+```
+项   离线RVA   期望绝对       实际           结论
+recv 0x1CA6BF8 0x7FFE07A16BF8 0x7FFE07A16BF8 MATCH
+send 0x7816B0  0x7FFE064F16B0 0x7FFE064F16B0 MATCH
+
+VERCHECK=PASS：该版本可迁移（离线定位与运行期 hook 一致）。
+```
+
+### 13.5 运行期留痕（VERCHECK）
+
+DLL 每次注入会在 `crash-guard.log` 开头写一行，便于任何时候回查"这次到底挂在哪"：
+
+```
+[8411046] recvhook: installed target=7ffe07a16bf8 enable=0
+[8411046] VERCHECK recv_rva=0x1CA6BF8 send_rva=0x7816B0 OK
+```
+
+任一项定位失败会写 `VERCHECK recv=missing send=ok NOT-READY` 之类，一眼能看出是收包还是发包失配。
+
+### 13.6 换版本 SOP（4 步，不停 QQ 也能先做前两步）
+
+1. **先离线定位**（QQ 可以照常跑，纯读文件）：`python test\locate_targets.py "<新版本 wrapper.node 路径>"`。
+2. 看结论：`recv=OK send=OK` → 继续；任一 `FAIL` → 先用 `test\recv_func_disasm.txt` 那套方法重新找锚点/特征，改 `qq_hook_v2.c` 里的 `marker` 或 `SSO_SIG`，重编。
+3. **替换 + 重启**：按 §12.6 的顺序停服务 → 换 `.dll`（`.node` 不用换，注入器与版本无关）→ 重启 QQ → 启服务。
+4. **验收**：`version_selfcheck.ps1` 出 `VERCHECK=PASS`；`crash-guard.log` 有 `VERCHECK ... OK`；`snowluma.log` 无 `Login readiness rejected`；DB 持续增长。
+
+> 迁移期**不要**跑 `v5_verify.js`/`v6_verify.js`（会抢 recv 管道）；用上面的自检 + 生产日志判断。
+
+
+---
+
+---
+
+## 十四、大版本升级预案
+
+> 版本号本身与我们无关（代码里没有"只支持 9.9.38"的硬编码）。真正会坏的只有三件事：
+> ① `wrapper.node` 还在不在、② 收包分发与发包入口的"锚"还在不在、③ 注入后的管道 + 帧协议有没有被官方改掉。
+
+### 14.1 四档风险与判定信号
+
+| 档 | 情况 | 判定信号（最先看到的地方） | 处置 | 预估耗时 |
+|---|---|---|---|---|
+| 1 | 只是 RVA/布局变了 | `locate_targets.py` 仍给 `recv=OK send=OK`，但 RVA 与基线不同 | 换同一个 DLL、重启，`version_selfcheck` 出 PASS | 5 分钟 |
+| 2 | 函数改名/挪段、MSF 对象图变化 | `recv function rva: NOT FOUND`；或注入后 `VERCHECK recv=missing`、`this=0` | 用 `recv_func_disasm.txt` 那套方法重新找锚点/特征 → 改 `marker`/`SSO_SIG` 重编 | 半天 |
+| 3 | 架构变化（SSO 挪进程 / 换 IPC / 不再 Electron+node） | 注入成功但没有任何 recv 帧；管道名对不上；JS 一直 `awaiting login` | 重新定注入点与管道契约，帧协议对齐 JS | 1–3 天 |
+| 4 | 帧协议/握手契约变了 | JS 报 `bad frame header`、`waitForHello` 超时、`Login readiness rejected` | 先 diff 官方 DLL 的常量（magic/version/op/hello 语义）再改 | 不确定 |
+
+档 4 是唯一"自检发现不了、只能靠现象定位"的：所有判据都要拿官方 DLL 的字符串/常量做对照。
+
+### 14.2 升级前的正确顺序
+
+1. **备份**新老两版 `wrapper.node`，保留 `native\pre-v2switch-20261213-181940\` 与 `official-node-backup\` 不动。
+2. **离线预判**（QQ 可以照常跑）：`python test\locate_targets.py "<新版本 wrapper.node>"`。`recv=OK send=OK` 才继续。
+3. **灰度**：只换 `.dll`（`.node` 注入器与版本无关，除非 JS 调用约定变了）。
+4. **重启 QQ + 服务**，然后看三处证据：
+   - `test\injector-health.log` 出现 `PASS`
+   - `crash-guard.log` 出现 `VERCHECK recv_rva=… send_rva=… OK`
+   - `snowluma.log` 无 `Login readiness rejected`、`outcome=failed` 为 0
+5. 任一不过 → 按 §12.6 回滚（`.node` 和 `.dll` 一起还原）。
+
+### 14.3 现在有的护栏 / 还缺什么
+
+**已有：**
+- 离线定位 + 一键对账（§十三）：不需要注入就能判断新版本能不能用。
+- 运行期 `VERCHECK` 留痕：每次注入都写清挂在哪两个 RVA。
+- 注入器健康校验（v2.5.9）：DLL 只有 recv+send 两个 hook 都装上才置位 `Local\SnowLumaV2Health_<pid>`，注入器等 10 秒读结果，并写 `test\injector-health.log`：
+  - `PASS` = 两个 hook 都就绪；
+  - `FAIL` = 注入了但 hook 没全就绪（版本不支持，提示回滚）；
+  - `UNKNOWN` = health 事件都没出现（DLL 没跑起来）。
+  这样"注入成功但采集没起来"不会再静默。
+- 发包盲挂保护：特征未命中且 RVA 入口字节不符时**拒绝挂**，只停发包、不崩 QQ。
+
+**还缺：**
+- **没有自动降级**。v2 顶掉了官方 DLL，一旦初始化失败采集就停，需要人按 §12.6 回滚。要做成自动回退，得让注入器在健康校验失败时改加载官方 DLL，但两条实现会争同名管道，属于要单独设计的事。
+- **uin 仍读 `test\uin.txt`**（§九.2 未做）。这是全链路里唯一还依赖固定地址的地方，比 RVA 更脆；大版本换账号模块时最先坏。
+
+### 14.4 升级当天 30 分钟清单
+
+```
+[ ] 备份 wrapper.node（新版 + 旧版）
+[ ] python test\locate_targets.py "<新 wrapper.node>"     → recv=OK send=OK ?
+[ ] 停服务（先 cmd 后 node）→ 换 .dll → 重启 QQ → 启服务
+[ ] pwsh test\version_selfcheck.ps1                        → VERCHECK=PASS + HEALTH=PASS ?
+[ ] Get-Content test\injector-health.log -Tail 1           → PASS ?
+[ ] snowluma.log 搜 "Login readiness rejected"            → 0 条 ?
+[ ] messages.db 计数 90 秒前后对比                          → 有增长 ?
+[ ] 任一不过 → 按 §12.6 回滚
+```
+
+
+---
+
+## 十五、v2.4.4：手动映射注入器 + unload 实现
+
+### 15.1 做了什么
+
+`injector.c` 从 2.4.3 的“只有 LoadLibraryW 一条路”升级为：
+
+- `loadModuleManualAsync` **默认手动映射**：自己解析 PE32+ → 远程 `VirtualAllocEx` 优先按 ImageBase 落位 → 本地组图（section 拷贝 + `.reloc` 的 `IMAGE_REL_BASED_DIR64`）→ 解析导入表 → 一次 `WriteProcessMemory` → 模拟 TLS → 调入口。
+- 手动映射失败**自动回退 LoadLibraryW**，并在 `test\injector-health.log` 记一行 `MAP_FALLBACK 手动映射失败(<原因>)`。宁可被看见，也不能注不进去。
+- `unloadModuleManualAsync` 真正实现（2.4.3 是直接抛异常）：
+  手动映射路径 = 调导出 `snowluma_prepare_unload_v1`（置 `g_running=0`）→ 连一下 `mojo.<pid>.control/.recv` 解开 `ConnectNamedPipe`/`ReadFile` 阻塞 → 补一次 `DLL_PROCESS_DETACH`（让 MinHook 拆 trampoline）→ 等 2s → `VirtualFreeEx` 整块释放；
+  LoadLibrary 路径 = 远程 `FreeLibrary(base)`。
+- 版本号全链改 2.4.4：`VERSION`、`README.md` 标题与版本表、`injector.c` 头注释 / `version` 导出 / `Init()` 字符串。
+
+**效果**：注入后目标进程 `Get-Process ... .Modules` 里查不到 `qq_hook_v2_prod.dll`（实测 `MODULE_IN_PEB=0`），PEB 模块链干净。
+
+### 15.2 三个把注入搞崩的坑（都实测踩到了）
+
+这三个是这轮真正的收获，任何一个没修都会表现成“注进去 → 目标进程静默消失”。
+
+**① 远程调用壳的栈对齐（`0xC0000005`）**
+
+壳代码原本是 `mov rcx,arg; mov edx,1; xor r8d,r8d; mov rax,fn; call rax; ret`。线程入口处 `RSP % 16 == 8`，直接 `call` 会让被调函数以 `RSP % 16 == 0` 进入，违反 x64 ABI —— mingw CRT 里一条 `movaps` 就 AV。
+
+修法：调用前 `sub rsp, 0x28`（32B 影子空间 + 8B 对齐），返回后 `add rsp, 0x28`。修完 `TlsAlloc`、TLS 回调、`DllMain` 全部一次过。
+
+**② 系统 DLL 基址并非跨进程一致**
+
+一开始按“kernel32 在每个进程同一基址”直接把本地 `kernel32!TlsAlloc` 地址丢给目标执行 → 目标线程以 `0xC0000005` 退出。
+
+修法：`sl2_remote_fn()` 做本地地址 → 所属模块（本地 Toolhelp 快照）→ 目标进程同名模块基址（目标 Toolhelp 快照）+ 同偏移。导入表也改成写**目标进程的地址**，不再照抄本地 `GetProcAddress` 结果。这样即使 ASLR 让两边基址不同也成立。
+
+**③ 导出表 RVA 不能当文件偏移**
+
+`unload` 要从磁盘 DLL 读 `snowluma_prepare_unload_v1` 的 RVA，原实现直接 `buf + VirtualAddress`。这个 DLL 的导出目录 RVA 是 `0x123000`，而文件只有 170,764B —— 越界读，直接崩在宿主进程里（表现为“点 unload 就把自己弄死”）。修法：所有 RVA 经 `sl2_rva2off()` 按节表换算成文件偏移。
+
+**附带修的**：`unload` 的 `OpenProcess` 少要 `PROCESS_VM_WRITE`，导致 DETACH 的 `WriteProcessMemory` 报 `gle=5`，DETACH 从来没发出去，随后整块释放正在跑的镜像 → 目标进程死。补上 `VM_WRITE|VM_READ` 后闭环。
+
+### 15.3 TLS 处理（这是手动映射和 LoadLibrary 的真正差别）
+
+加载器会给模块分配 TLS 索引并写进 `IMAGE_TLS_DIRECTORY.AddressOfIndex`，再按 `AddressOfCallBacks` 逐个回调。手动映射没有这一步，必须自己补：
+
+1. 远程调目标进程的 `TlsAlloc` 拿槽位（经 ② 的重定位）；
+2. `WriteProcessMemory` 把槽位号写回镜像的 `AddressOfIndex` 位置；
+3. 再按顺序调回调（本 DLL 3 个：`__dyn_tls_init` 等）；
+4. 最后调入口 `DllMainCRTStartup(base, DLL_PROCESS_ATTACH, 0)`，要求返回非 0 且**不是** `>= 0xC0000000` 的异常码。
+
+实测 `tlsIdx=39`，3 个回调全过，`DllMain` 正常置位 health 事件。
+
+### 15.4 验证过程
+
+| 步骤 | 靶子 | 结果 |
+|---|---|---|
+| 本地映射复现器（`test\local_mapload.c`） | 自身进程 | `entry returned 1`，证明组图/重定位/导入逻辑本身正确 |
+| 最小测试 DLL（`test\sl2_test_dll.c`，带 TLS 探针与心跳线程） | notepad | 注入→`attach` 落盘、`tlsHits=1`、心跳 22 次→`unload`→进程存活、心跳停止 |
+| 真实 `qq_hook_v2_prod.dll` | notepad | 注入成功、`prepare_unload` RVA=`0x52F0`、`DETACH ec=0x1`、释放后进程存活（health=UNKNOWN 属预期：notepad 里找不到 QQ 版式） |
+| **生产 QQ** | `QQ.exe` pid <pid> | `PASS [manual-map] recv+send hook 均已就绪`，`MODULE_IN_PEB=0`，登录 `uin=173****179`，双管道 hello，`groups=49/49 members=43219 failed=0`，DB 25s 增 14 条 |
+| 只重启采集（不动 QQ） | 同上 | 走 `method="reconnect"`（日志 `already has SnowLuma pipe; will reconnect`），**没有二次注入**，health 日志无新增，采集立即恢复 |
+
+### 15.5 生产部署与回滚
+
+- 新 `.node` 105,058B（2.4.4）；`.dll` 仍是 v2.5.9 170,764B，**这轮没动 DLL**。
+- 备份：`D:\SnowLuma\app\native\snowluma-win32-x64.node.old-20261213-2015`（93,141B，2.5.9 注入器）。
+- 换文件仍必须先 `Move-Item` 改名再写新文件（已映射的文件不能直接覆盖）。
+- 重启顺序：先杀 `cmd.exe`（`launch.cmd`）→ 再杀 `node`；QQ 需整体退出再启动，才会触发全新注入（QQ 里已有管道时 JS 走 reconnect，不会调 `loadModuleManualAsync`）。
+- 回滚：`Move-Item` 回 `*.node.old-20261213-2015` → 重启采集 → 若 QQ 里已是手动映射镜像，重启 QQ 一次即可清干净（手动映射的镜像 `FreeLibrary` 无效，`unloadModuleManualAsync` 是唯一正确路径）。
+
+### 15.6 仍然存在的边界
+
+- **卸载是“尽力而为”**：`prepare_unload` + DETACH + 释放的窗口里，若还有线程在被释放的代码上跑，进程会挂。生产上卸载 QQ 里的 hook 没有实际意义（直接重启 QQ 更干净），所以 `unload` 只用于测试与灰度试注入。
+- **只有自己注入的模块能卸**：`g_loaded` 表按 pid 记录 base/方式，进程重启后记录即失效（这是有意的，避免误卸别人的模块）。
+- **手动映射的镜像不受系统异常处理登记**：崩溃时 WER 看不到模块名，排障只能靠 `injector-health.log` 与 `unload-debug.log`。
+
