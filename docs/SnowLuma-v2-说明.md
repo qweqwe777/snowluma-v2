@@ -549,3 +549,17 @@ python -c "import sqlite3;con=sqlite3.connect('file:D:/SnowLuma/app/data/173****
 | 生产路径 | `D:\SnowLuma\app\native\snowluma-win32-x64.{node,dll}` |
 | 日志 | `D:\SnowLuma\snowluma.log`、`test\{crash-guard,injector-health,unload-debug}.log` |
 | 数据库 | `D:\SnowLuma\app\data\<uin>\messages.db` |
+
+## 15. 控制台「关于」页的版本号与「检查更新」
+
+**版本号显示源**（容易踩的坑）：关于页角标和「当前版本」不是读 `release.json`，而是读前端 bundle 里内联的 package 常量 —— `D:\SnowLuma\app\client\assets\router-*.js` 中的 `version:` 字段（全 client 目录只有这一处）。2026-12-13 之前该值是 `2.4.2`（闭源原版的版本），所以页面一直显示 v2.4.2，而 `package.json` / `release.json` / `index.mjs` 内嵌的元数据是 `2.4.3-v2`。
+
+**已对齐 2.4.4**（2026-12-13 20:50）：
+
+- `client/assets/router-_TYMdJui.js` → `version:`2.4.4``（1 处）
+- `package.json`、`release.json`、`index.mjs` 内嵌 package → `2.4.4`
+- `client/assets/settings-page-C7mrOgzU.js` 两处渲染加了 `D?.version??D` 兜底（无论导出的是字符串还是对象都能正确显示）
+- 备份在 `D:\SnowLuma\app\backup-version-20261213-2050\`
+- 生效方式：前端强刷（Ctrl+F5）即可；`release.json`/`index.mjs` 的元数据需重启采集才读到新值
+
+**「检查更新」报红字跟版本号无关**：更新器固定去查官方仓库 `https://github.com/SnowLuma/SnowLuma` 的 release 页（`settings-page` 里的常量），本 fork 是私有仓库且没有 release，于是 404/403/500，并提示「发布页面不是 SnowLuma 正式版本」。前端更新来源只支持 `auto|direct|mirror`，没有「关闭」。三种处理：① 忽略（只影响这一个按钮）；② 在本仓库发 release，再用 mirror/direct 指向它；③ 改常量或隐藏入口（要动前端 bundle）。

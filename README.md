@@ -44,6 +44,8 @@ PIPE_TEST_OK
 
 ## 与官方 2.4.2 的兼容性
 
+> 控制台「关于」页的版本号取自前端 bundle 内联常量（`client/assets/router-*.js`），已于 2026-12-13 对齐为 `2.4.4`；详见说明文档 §15。
+
 - **JS 层零改动可换**：`injector.c` 实现了 `injector.ts` 期待的全部 4 个函数
   （`getAllMainProcessAsync` / `loadModuleManualAsync` / `unloadModuleManualAsync` /
   `getFileHoldersAsync`），名字、参数、返回结构一致，`await` 语义兼容。
