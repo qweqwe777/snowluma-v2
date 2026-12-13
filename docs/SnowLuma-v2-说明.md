@@ -570,4 +570,4 @@ python -c "import sqlite3;con=sqlite3.connect('file:D:/SnowLuma/app/data/173****
 - 更新来源保持默认 `auto`（先直连本仓库，镜像仅作前缀代理）；`APP_VERSION` 已是 2.4.4，检查结果为「当前已是最新版本」，红字消失
 - 日后发版只需：打 tag `vX.Y.Z` + 挂同名 `SnowLuma-vX.Y.Z-win-x64-lite.zip`，manifest 里 version/target 对齐即可被在线更新识别
 
-> 注：仓库公开后，历史提交里仍留有旧的 QQ 号/进程号（当前文件已脱敏）；若要彻底清除需重写 git 历史。
+> 注：2026-12-13 21:10 已重写 git 历史并强推，全历史（含旧提交）中的 QQ 号/进程号均脱敏为 `173****179` / `<pid>`；远程克隆复核 0 命中，备份 bundle 在本地 `dist/`（不入库）。
