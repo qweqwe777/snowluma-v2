@@ -7,9 +7,24 @@
 
 | 组件 | 文件 | 状态 |
 |---|---|---|
-| 注入器 .node | `native/snowluma-v2-win32-x64.node`（源码 `native/injector.c`） | ✅ 可用，接口与官方 addon 逐一对齐 |
-| hook DLL 框架 | `native/hook_dll/qq_hook_v2.c` → `qq_hook_v2.dll` | ✅ QPS1 双管道 + echo，SSO hook 未接入 |
-| 端到端自测 | `test/smoke.js`、`test/pipe_test.js` | ✅ 全绿 |
+| 注入器 .node | 源码 `native/injector.c`（构建产物不入库，用 `build.cmd` 生成） | ✅ 默认手动映射（不进 PEB 模块链），失败自动回退 `LoadLibraryW`；`unloadModuleManualAsync` 已实现 |
+| hook DLL | `native/hook_dll/qq_hook_v2.c` | ✅ QPS1 双管道 + SSO 收发 hook（recv/send）+ op6 入站推流 + 发包观测 |
+| 版本迁移工具 | `test/locate_targets.py`、`test/version_selfcheck.ps1` | ✅ 离线 RVA 定位（recv/send）+ 运行期对账 `VERCHECK=PASS` |
+| 注入健康校验 | `injector.c` + `test/injector-health.log` | ✅ 双 hook 就绪才置事件，注入器等 10s 读取并落盘 PASS/FAIL/UNKNOWN |
+| 文档 | `docs/v2-verify-result-2026-12-13.md` | ✅ 含 §14 大版本升级预案、§15 手动映射实现与三个崩溃坑 |
+
+## 仓库结构
+
+```
+native/           注入器（injector.c）与 hook DLL 源码、协议头
+native/hook_dll/  qq_hook_v2.c（主线）+ 历史探针/变体源码（研究过程留存）
+test/             验证脚本（JS/Python/PowerShell）、手动映射冒烟靶子、离线定位器
+docs/             交接文档、验证结果、2.4.4 实现记录
+deploy/           部署与切换脚本
+build.cmd         w64devkit + MinHook + Node 头的构建入口
+```
+
+> 二进制、日志、dump、账号信息（`test/uin.txt`）均已由 `.gitignore` 排除。
 
 实测输出（2026-11-16）：
 
@@ -32,11 +47,10 @@ PIPE_TEST_OK
   `getFileHoldersAsync`），名字、参数、返回结构一致，`await` 语义兼容。
 - **管道协议字节级兼容**：QPS1 帧头 40 字节按 `FrameReader` 逆向规范实现，
   管道名同款 `\\.\pipe\mojo.<pid>.control / .recv`，hello 语义同款。
-- 已知差异（诚实清单）：
-  1. 注入用远程 `LoadLibraryW`（官方是手动映射，不进 PEB 模块链）。隐蔽性弱于官方，
-     换来全链路可控。手动映射器在 v2.4.4。
-  2. `unloadModuleManualAsync` 尚未实现（抛错提示）。
-  3. hook DLL 只实现 op:1/op:2 + echo；SSO 收发转发在 v2.4.4。
+- 已知差异（诚实清单，截至 2.4.4）：
+  1. 注入默认手动映射（自己解析 PE + 模拟 TLS + 跨进程导入重定位），失败回退 `LoadLibraryW` 并记 `MAP_FALLBACK`。
+  2. `unloadModuleManualAsync` 走 `prepare_unload` → 断管道 → `DLL_PROCESS_DETACH` → 整块释放；属"尽力而为"，生产上重启 QQ 更干净。
+  3. hook DLL 已接入 SSO 收发与 op6 推流；`uin` 仍读 `test\uin.txt`（未改成从进程内取）。
 
 ## 构建
 
