@@ -562,4 +562,12 @@ python -c "import sqlite3;con=sqlite3.connect('file:D:/SnowLuma/app/data/173****
 - 备份在 `D:\SnowLuma\app\backup-version-20261213-2050\`
 - 生效方式：前端强刷（Ctrl+F5）即可；`release.json`/`index.mjs` 的元数据需重启采集才读到新值
 
-**「检查更新」报红字跟版本号无关**：更新器固定去查官方仓库 `https://github.com/SnowLuma/SnowLuma` 的 release 页（`settings-page` 里的常量），本 fork 是私有仓库且没有 release，于是 404/403/500，并提示「发布页面不是 SnowLuma 正式版本」。前端更新来源只支持 `auto|direct|mirror`，没有「关闭」。三种处理：① 忽略（只影响这一个按钮）；② 在本仓库发 release，再用 mirror/direct 指向它；③ 改常量或隐藏入口（要动前端 bundle）。
+**「检查更新」已接通自建源**（2026-12-13 21:00）：更新器原本写死查官方 `SnowLuma/SnowLuma`，且匿名请求访问私有仓库必然 404。处理如下：
+
+- 仓库 `qweqwe777/snowluma-v2` 已转为 **public**（在线更新必须匿名可读）
+- `index.mjs` 里 5 处 `SnowLuma/SnowLuma` 全部改为 `qweqwe777/snowluma-v2`（RELEASE_ROOT、API、下载地址、发布页解析）
+- 已发布 Release **v2.4.4**，资产 `SnowLuma-v2.4.4-win-x64-lite.zip`（6.6MB / sha256 `e0826a03…3549`），包内根目录带 `release.json`（version 2.4.4、target win32-x64、entries 齐全，已剔除 native 里的旧备份）
+- 更新来源保持默认 `auto`（先直连本仓库，镜像仅作前缀代理）；`APP_VERSION` 已是 2.4.4，检查结果为「当前已是最新版本」，红字消失
+- 日后发版只需：打 tag `vX.Y.Z` + 挂同名 `SnowLuma-vX.Y.Z-win-x64-lite.zip`，manifest 里 version/target 对齐即可被在线更新识别
+
+> 注：仓库公开后，历史提交里仍留有旧的 QQ 号/进程号（当前文件已脱敏）；若要彻底清除需重写 git 历史。

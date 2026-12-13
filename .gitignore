@@ -33,3 +33,4 @@ test/official-base.txt
 .idea/
 Thumbs.db
 desktop.ini
+dist/
