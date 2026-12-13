@@ -4,6 +4,7 @@
 > 蓝图与逆向依据：`dsh-qq-collector/docs/SNOWLUMA-REWRITE.md`
 >
 > **完整说明（架构 / 协议 / 构建 / 部署 / 排障 / 版本迁移）：[`docs/SnowLuma-v2-说明.md`](docs/SnowLuma-v2-说明.md)**
+> 后续方向与优先级：[docs/ROADMAP.md](docs/ROADMAP.md)（P0 工程化 / P1 可交付 / P2 能力边界）。
 
 ## 本版本包含什么
 

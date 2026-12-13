@@ -34,3 +34,8 @@ test/official-base.txt
 Thumbs.db
 desktop.ini
 dist/
+
+# ---- 运行期配置/账号数据（绝不能入库）----
+config/
+data/
+logs/
