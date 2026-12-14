@@ -13,8 +13,8 @@
 
 | # | 事项 | 为什么现在做 | 验收标准 |
 |---|------|--------------|----------|
-| P0-1 | 在线更新**真升级**演练 | 目前只验证了「检查更新」，下载→校验→暂存→重启应用→失败回滚一次没跑过 | 从 2.4.4 在线升到 2.4.5：资产 sha256 校验通过、重启后版本变 2.4.5、`messages.db` 连续、QQ 掉线后能自动重连；人为篡改 zip 时能回滚到 2.4.4 且不丢文件 |
-| P0-2 | 生产 **unload 演练** | unload 只在 notepad 靶子上验证过，生产从未热卸载 | 低峰窗口执行 `prepare_unload` → DETACH → `VirtualFreeEx`：`MODULE_IN_PEB=0`、QQ 进程存活、重新注入后双管道恢复、DB 正常写入 |
+| P0-1 ✅ | 在线更新**真升级**演练 | 目前只验证了「检查更新」，下载→校验→暂存→重启应用→失败回滚一次没跑过 | 2026-12-14 21:16 窗口完成：Release v2.4.5 匿名 digest 与本地 sha256 双一致、资产 HTTP 可取（ZIP 魔数 `50 4B 03 04`）、暂存→重启→`[Update] 已更新至 v2.4.5`，停机 29 秒；`release.json`/`package.json`/前端 bundle 三处均 2.4.5，`login detected` + warmup 49/49 failed=0，DB 连续。**未覆盖子项**：篡改 zip 触发回滚（留待 P1） |
+| P0-2 ⏸ | 生产 **unload 演练** | unload 只在 notepad 靶子上验证过，生产从未热卸载 | **阻塞**：目标进程模块表不可读（`Get-Process -Module` 返回 0 项、WMI `Win32_Module` 不可用），注入器也未把 DLL 基址落盘，升级重启后内存中的 base 丢失，无法定位待卸载镜像。靶子侧已复验通过（`UNLOAD manual-map 已卸载（prepare_unload + DETACH + 释放）`，心跳停止、进程存活）。拆为 P1-1：注入器返回并持久化 base + 提供 `MODULE_IN_PEB` 只读探测 |
 | P0-3 ✅ | 发版脚本 `scripts/package-release.ps1` | 现在靠手工拷 `native` 再 `Compress-Archive`，容易把 `.old-*` 备份打进去 | 已落地：一条命令产出 `SnowLuma-vX.Y.Z-win-x64-lite.zip`，自动剔备份、打印 size + sha256、`-Publish` 直接发 Release |
 | P0-4 ✅ | stdout 日志留存 | `launch.cmd` 超过 5MB 直接清空，崩溃即丢证据（本次排障已踩） | 已落地：启动时把超大日志归档到 `logs\stdout-<时间戳>.log`（保留 7 天），实测 17.4MB 旧日志完整归档 |
 

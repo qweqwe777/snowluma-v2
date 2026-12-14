@@ -550,3 +550,24 @@ DLL 每次注入会在 `crash-guard.log` 开头写一行，便于任何时候回
 - **只有自己注入的模块能卸**：`g_loaded` 表按 pid 记录 base/方式，进程重启后记录即失效（这是有意的，避免误卸别人的模块）。
 - **手动映射的镜像不受系统异常处理登记**：崩溃时 WER 看不到模块名，排障只能靠 `injector-health.log` 与 `unload-debug.log`。
 
+
+## 2026-12-14 21:16 维护窗口（P0-1 / P0-2）
+
+**P0-1 在线升级演练：通过**
+
+- 发布 `v2.4.5`：资产 `SnowLuma-v2.4.5-win-x64-lite.zip`，6,910,352 B，匿名 API `digest=sha256:aa22ea57…52b3c` 与本地一致；HTTP 取首四字节 `50 4B 03 04`（重试 3 次中 2 次成功，1 次 `Recv failure`，属 GitHub 链路抖动）
+- 停机：21:16:40 → 21:17:09，共 29 秒
+- 应用结果：日志 `[Update] 已更新至 v2.4.5`；`release.json`/`package.json` = 2.4.5；前端 `router-_TYMdJui.js` 内 `version:`2.4.5``
+- 运行验收：`login detected PID=7364`、warmup `groups=49/49 members=43217 failed=0`、`messages.db` 连续增长、采集只有一组进程（24636 + 子 25824）
+- 回滚备份：`D:\SnowLuma\backup\{native,config,root}-20261214-2113`
+
+**P0-2 生产 unload 演练：阻塞，未执行**
+
+- 阻塞链：①`Get-Process -Module` 对 QQ 返回 0 项、`Get-CimInstance Win32_Module` 不可用，模块表读不到；②注入器未把 DLL 基址落盘；③应用重启后内存中的 base 丢失 → `unloadModuleManualAsync(pid, base)` 无参可传
+- 靶子复验（notepad）：`LOAD base64=8270708736` → 心跳 22 beats → `UNLOAD=ok` → beats 25→26 后停止、进程存活；health 记录 `UNLOAD manual-map 已卸载（prepare_unload + DETACH + 释放）`。结论：unload 实现可用，缺的是生产侧基址来源
+- 拆出 P1-1：注入器返回并持久化 base；补一个只读 `MODULE_IN_PEB` 探测接口
+
+**窗口期副产物**
+
+- 发现 QQ 19:49 自重启实例（pid 27892）带进程保护：手动映射 `TLS 回调` 失败 → 回退 LoadLibraryW → `CreateRemoteThread`/`VirtualAllocEx` 均失败，`taskkill` 报 handle invalid，无法注入也无法结束
+- 08 点后日志单文件涨到 309 MB（TRACE 级），仅启动时归档 → 建议运行期轮转或默认 `info`
