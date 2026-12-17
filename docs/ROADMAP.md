@@ -44,10 +44,12 @@
 - `native/injector.c` 注入前先探测目标进程加载器是否就绪（`PEB->Ldr->Initialized` + `kernel32.dll` 在模块链里，最多等 10s）：就绪才走手动映射；超时未就绪跳过手动映射直接回退 LoadLibraryW 并记 `MAP_FALLBACK`。
 - 验收：notepad 靶子 `ready=1` 手动映射+unload 通过；挂起态 notepad（`Ldr.Initialized=0 kernel32=0`）`ready=0` 走回退不进手动映射；生产部署后采集约 7 秒恢复（`reconnect`，无二次注入），warmup 49/49 failed=0。详见 `v2-verify-result-2026-12-13.md` 2026-12-17 段。
 
-### 2.5 异常分发递归导致栈溢出（12-15 QQ 崩溃根因，待查）
+### 2.5 异常分发递归导致栈溢出（12-14/15 三次 QQ 崩溃根因，待查；12-17 已排除 Dr0/VEH）
 
 - minidump 证据（`QQ.exe.32792.dmp`）：`0xc0000005` 在坏地址 `0x2e8942707` → 栈上 3272 层嵌套 CONTEXT（每层 `Rip=0x2e8942707`、`Dr0=wrapper+0x7816b0`、`Dr7=0x401`、`EFlags` 含 RF）→ 8.38 MB 栈耗尽。**不是注入时机问题**。
-- 下一步：确认异常链里哪个环节对这条 AV 返回了 `EXCEPTION_CONTINUE_EXECUTION`（候选：`crash_guard_veh` 在 VEH 内 `longjmp`、`sso_veh` 的 Dr0+RF 路径、QQ 自身异常链），并查清 `0x2e8942707` 这个跳转目标的来源；修复思路：VEH 内不做 `longjmp` / 只对真实 `#DB` 且 `Rip==g_ssoTarget` 时置 RF，否则一律 `CONTINUE_SEARCH`。
+- 12-17 晚续查：ntdll 反汇编确认 `0x52310`＝`RtlDispatchException(ER,CTX)`，其「已处理」分支 `0x52639`（`bl=1` 后再调 `0x79a54(ER,CTX,1)`）→ 确有 handler 对这条 AV 回 `EXCEPTION_CONTINUE_EXECUTION`；全 178 个模块导入扫描：glib 的 VEH 非调试器时只回 `CONTINUE_SEARCH`（排除），`QQNT.dll` 自己动态解析 `AddVectoredExceptionHandler`（未定）。
+- 防御性修复：hook DLL **v2.6.0** 删掉 Dr0+VEH（`sso_arm_thread/sso_arm_all/sso_veh/sso_watcher`），this 改由 MinHook sendhook detour 首抓（部署后首条即 `sendhook: this=…`）；**反证**：部署后 19:43:32 QQ 再次崩溃（新转储 `QQ.exe.20664.dmp`，`RIP=0x316f12487`，同样 ~9800 层，**Dr0~Dr7 全 0**）→ 与 Dr0/VEH 无关。四次崩溃进程 uptime 15–216 秒，都在启动后 1–4 分钟内。
+- 下一步：查 QQNT.dll 注册的 VEH / UIAutomationCore 等（新转储栈上模块 `QQNT/UIAutomationCore/initIpc_x64.node/aiep_sbox/…`，旧转储是 AudioFoundation 链，崩的线程每次不同）；可在 hook DLL 加 first-chance 记录环做取证。
 - 验收：连续 N 次注入 + 登录 + warmup 无栈溢出；或崩溃转储不再出现 `KiUserExceptionDispatcher` 递归特征。
 
 ## 3. P2（1–2 个月，能力边界）

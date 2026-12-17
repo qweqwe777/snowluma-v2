@@ -1,4 +1,4 @@
-/* qq_hook_v2 —— SnowLuma v2 hook DLL（生产版本 v2.5.9）
+/* qq_hook_v2 —— SnowLuma v2 hook DLL（生产版本 v2.6.0）
  *
  * 在 QQ 主进程内提供：
  *   1. 双命名管道服务器：\\.\pipe\mojo.<pid>.control / .recv（对齐官方 mojo 命名）
@@ -8,6 +8,7 @@
  *      - recv：MSF recv 函数入口，入站包推 op6（flags=0x8 RECV_PATH）
  *      - send：SSO 发包目标 MinHook，抓 this + 推发包观测 op6（flags=0x2 OBS_SEND）
  *   5. this 捕获：MSF+0x130/+0x138 双路径互校，回退结构签名扫描；发包入参刷新
+ *      v2.6.0 起不再用 Dr0 硬件断点 + VEH 抓 this（ROADMAP 2.5 防御性修复，注释见 sso_init 上方）
  *   6. 版本自检（vercheck_log）：运行期 hook RVA 写 crash-guard.log；
  *      发包入口未命中特征时拒绝盲挂（宁可不挂，也不把 QQ 打崩）
  *   7. 注入健康校验（health_mark）：recv+send 均就绪才置
@@ -33,9 +34,8 @@
 
 static void init_hook(void);   /* 观测 hook 初始化（v2.4.4） */
 static uint64_t g_uin;
-static volatile ULONG_PTR g_ssoThis;   /* 由 Dr0+VEH 从真实 SSO 发送里抓（v2.5） */
+static volatile ULONG_PTR g_ssoThis;   /* 发包 this：sendhook detour / MSF 拓扑发现（v2.5.3+）；v2.6.0 起不再用 Dr0+VEH 抓 */
 static uint64_t detect_uin(void);
-static void sso_arm_thread(HANDLE th);   /* v2.5.1：forward_thread 自武装用 */
 static void send_hook_init(void);        /* v2.5.3：发包目标 MinHook（确定性抓 this + 观测） */
 static void vercheck_log(void);          /* v2.5.8：版本自检留痕 */
 static void health_mark(void);           /* v2.5.9：注入后健康事件，供注入器判定 */
@@ -925,7 +925,6 @@ static const unsigned char SSO_SIG[] = {
 
 static void* g_ssoTarget = NULL;
 static void* g_slot6 = NULL;
-static volatile LONG g_ssoHits = 0;
 
 typedef struct {
     uint32_t rid;
@@ -1282,79 +1281,19 @@ static void send_hook_init(void) {
     health_mark();   /* v2.5.9：两个 hook 都装上了才置事件，注入器据此判定成功 */
 }
 
-static void sso_arm_thread(HANDLE th) {
-    CONTEXT c;
-    memset(&c, 0, sizeof(c));
-    c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-    if (!GetThreadContext(th, &c)) return;
-    c.Dr0 = (DWORD64)(ULONG_PTR)g_ssoTarget;
-    c.Dr7 |= 0x1;
-    c.Dr7 &= ~(0xFULL << 16);
-    c.Dr6 = 0;
-    SetThreadContext(th, &c);
-}
-
-static void sso_arm_all(void) {
-    static DWORD done[1024];
-    static int ndone = 0;
-    static CRITICAL_SECTION cs;
-    static int inited = 0;
-    if (!inited) { InitializeCriticalSection(&cs); inited = 1; }
-
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snap == INVALID_HANDLE_VALUE) return;
-    THREADENTRY32 te;
-    te.dwSize = sizeof(te);
-    DWORD me = GetCurrentProcessId(), self = GetCurrentThreadId();
-    if (Thread32First(snap, &te)) {
-        do {
-            if (te.th32OwnerProcessID != me || te.th32ThreadID == self) continue;
-            int seen = 0;
-            EnterCriticalSection(&cs);
-            for (int i = 0; i < ndone; i++) if (done[i] == te.th32ThreadID) { seen = 1; break; }
-            LeaveCriticalSection(&cs);
-            if (seen) continue;
-            HANDLE th = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT |
-                                   THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION,
-                                   FALSE, te.th32ThreadID);
-            if (!th) continue;
-            SuspendThread(th);
-            sso_arm_thread(th);
-            ResumeThread(th);
-            CloseHandle(th);
-            EnterCriticalSection(&cs);
-            if (ndone < (int)(sizeof(done) / sizeof(done[0]))) done[ndone++] = te.th32ThreadID;
-            LeaveCriticalSection(&cs);
-        } while (Thread32Next(snap, &te));
-    }
-    CloseHandle(snap);
-}
-
-static LONG CALLBACK sso_veh(EXCEPTION_POINTERS* ep) {
-    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP)
-        return EXCEPTION_CONTINUE_SEARCH;
-    CONTEXT* c = ep->ContextRecord;
-    if ((void*)(ULONG_PTR)c->Rip != g_ssoTarget) return EXCEPTION_CONTINUE_SEARCH;
-    if (!g_ssoThis && c->Rcx) {
-        g_ssoThis = (ULONG_PTR)c->Rcx;
-        char b[96];
-        _snprintf(b, sizeof(b), "sso: this captured = %llx", (unsigned long long)g_ssoThis);
-        guard_log(b);
-    }
-    /* v2.5.3：obs 改由 send-target MinHook 统一捕获（覆盖所有线程），此处不再重复推流 */
-    InterlockedIncrement(&g_ssoHits);
-    c->EFlags |= 0x10000;
-    return EXCEPTION_CONTINUE_EXECUTION;
-}
-
-static DWORD WINAPI sso_watcher(LPVOID p) {
-    (void)p;
-    while (InterlockedCompareExchange(&g_running, 1, 1)) {
-        sso_arm_all();
-        Sleep(1500);
-    }
-    return 0;
-}
+/* ---- v2.6.0：移除 Dr0 + sso_veh（ROADMAP 2.5 防御性修复）----
+ * 2.5 调查结论：12-14/12-15 三次 QQ 崩溃的转储里，栈上是 3272 层嵌套异常分发
+ * （每层 0xA00 字节，CONTEXT.rip=0x2e8942707、Dr0=wrapper+0x7816b0、Dr7=0x401、EFlags 带 RF），
+ * 8.38MB 栈耗尽；ntdll!RtlDispatchException 的「已处理」路径（0x180052639，bl=1 后再调
+ * 0x180079a54 第二遍）说明链上有 handler 对这条 AV 回了 EXCEPTION_CONTINUE_EXECUTION。
+ * 我们自己的代码里唯一会回 CONTINUE_EXECUTION 的就是 sso_veh（Dr0 硬件断点 #DB → 置 RF）。
+ * 而它从 v2.5.3 起已经多余：this 由 MinHook detour（my_send_target 的 a1）与 MSF 拓扑发现
+ * （discover_sso_this，生产日志 10 次命中）两条路拿；生产日志 sendhook 一次没触发过
+ * 「sendhook: this=」（说明 recv 拓扑总先到），但 my_send_target 仍会先兜底置 g_ssoThis。
+ * Dr0 武装是「给每个线程装硬件断点」，每次 SSO 发送都触发 #DB → VEH → 回 CONTINUE_EXECUTION
+ * 重新执行同一地址，这条路径既把我们的 VEH 塞进 QQ 所有线程的异常链，也是全进程唯一
+ * 由我们制造的「异常→继续执行」循环源。移除后：不再写任何线程的 Dr0/Dr7，不再注册 VEH。
+ */
 
 static void* sso_resolve_target(HMODULE w) {
     void* t = sso_scan(w, SSO_SIG, sizeof(SSO_SIG));
@@ -1392,13 +1331,11 @@ static void sso_init(void) {
     }
     if (!g_slot6) guard_log("sso: 没找到 slr*.tmp（回包会拿不到）");
 
-    AddVectoredExceptionHandler(1, sso_veh);
-    sso_arm_all();
-    CreateThread(NULL, 0, sso_watcher, NULL, 0, NULL);
+    /* v2.6.0：不再注册 sso_veh、不再 sso_arm_all 写线程 Dr0、不再起 sso_watcher 线程 */
     CreateThread(NULL, 0, obs_push_thread, NULL, 0, NULL);   /* v2.5.1：观测推流 */
 
     char lb[128];
-    _snprintf(lb, sizeof(lb), "sso: target=%p slot6=%p（等一条真实 SSO 流量拿 this）",
+    _snprintf(lb, sizeof(lb), "sso: target=%p slot6=%p（v2.6.0 无 Dr0/VEH，this 由 sendhook/recv 拓扑抓）",
               g_ssoTarget, g_slot6);
     guard_log(lb);
 }
@@ -1630,7 +1567,7 @@ typedef struct {
 
 static DWORD WINAPI forward_thread(LPVOID param) {
     forward_job_t* job = (forward_job_t*)param;
-    sso_arm_thread(GetCurrentThread());   /* v2.5.1：自武装 Dr0——自发请求也进观测流，新实例立刻抓到 this */
+    /* v2.6.0：不再自武装 Dr0（sso_arm_thread 已删） */
     if (job) {
         v2_forward_sso(job->cmd, job->body, job->bodyLen, job->requestId);
         if (job->body) free(job->body);

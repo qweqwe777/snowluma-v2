@@ -604,3 +604,38 @@ DLL 每次注入会在 `crash-guard.log` 开头写一行，便于任何时候回
 ### 回滚
 
 `Move-Item D:\SnowLuma\app\native\snowluma-win32-x64.node.old-20261217-191147 D:\SnowLuma\app\native\snowluma-win32-x64.node` → 重启采集（只重启采集不重启 QQ 走 reconnect）。
+
+
+## 2026-12-17 晚 2.5 续查：移除 Dr0+VEH（hook DLL v2.6.0）→ 崩溃复现，证明与 sso_veh 无关
+
+### 本轮新证据（只读）
+
+- ntdll 反汇编（EAT + .pdata）：`0x52310` 起是未导出的 `RtlDispatchException(ExceptionRecord, ContextRecord)`（RCX=ER, RDX=CTX）——`0x52371 call 0x79a54(ER,CTX,0)` 调 VEH 列表；`0x52376 test al,al; jne 0x52639`；`0x52639` 是「已处理」分支：`bl=1` 后再 `call 0x79a54(ER,CTX,1)` 并 `mov al,bl` 返回 1 → KiUserExceptionDispatcher 拿 TRUE → RtlRestoreContext。**说明链上确有 handler 对这条 AV 回了 EXCEPTION_CONTINUE_EXECUTION**。
+- 32792 转储层结构复核：每层 0xA00 字节 = CONTEXT@C（Dr0=wrapper+0x7816b0、Dr7=0x401、EFlags 0x10206 带 RF）→ C+0x4F0 是 EXCEPTION_RECORD{0xc0000005, ExceptionAddress=0x2e8942707, NumberParameters=2, info=[0,0x10]}；RSP=C+0x720；那第 3273 个「异常 CONTEXT」（Rip=ntdll+0x5234e）其实是同一 dispatch 函数内部的现场，不是另一 handler。
+- 178 个模块全量导入扫描：带 AddVectoredExceptionHandler 的只有 glib（libglib-2.0-0.dll，VEH 0x180094f00：IsDebuggerPresent==0 时只会返回 0=CONTINUE_SEARCH，已排除）、QQNT.dll（字符串动态解析，同时导入 RemoveVectoredExceptionHandler，未定）、apphelp（系统库）。
+- 12-17 的 QQNT.dll 里 AddVectoredExceptionHandler 字符串只出现在一张 API 名表里（无 lea 交叉引用，应是运行时按名解析）。
+
+### 防御性修复：hook DLL v2.6.0（删 Dr0+VEH）
+
+- `native/hook_dll/qq_hook_v2.c` 删除 `sso_arm_thread / sso_arm_all / sso_veh / sso_watcher`+`g_ssoHits`；`sso_init` 不再 AddVectoredExceptionHandler(1, sso_veh)、不再写任何线程 Dr0/Dr7；`forward_thread` 不再自武装；this 捕获只靠 `my_send_target` detour（MinHook，a1）+ `discover_sso_this`（MSF 拓扑）。
+- 构建：`dist/build-v260/qq_hook_v2.dll` 169,255 B，sha256 `A81AD9B7AF2DBDA763864668AC1B05731CBDBA91EAEEEF7F8CE682FE485DD166`（gcc 无 warning）。
+- 部署：停采集 → 停 QQ → 备份 `snowluma-win32-x64.dll.old-20261217-194227`（170,764 B）→ 换新 dll → 起 QQ → 起采集（`Start-Process D:\233-offload\qq937-full\Files\QQ.exe`；`Start-Process explorer.exe '"D:\SnowLuma\start-hidden.vbs"'`）。
+- 验收（19:42:42）：`PID=20664 PASS [manual-map] recv+send hook 均已就绪`；`VERCHECK recv_rva=0x1CA6BF8 send_rva=0x7816B0 OK`；`sso: target=… （v2.6.0 无 Dr0/VEH，this 由 sendhook/recv 拓扑抓）`；**`sendhook: this=1d05c950000`**（日志里第一次出现 sendhook 抓到 this）；warmup 48/49 member=41571 failed=1。
+
+### 关键反证：换完 dll 后 19:43:32 QQ 又崩了（同形，但 Dr0~Dr7 全 0）
+
+- 新转储 `QQ.exe.20664.dmp`（48,262,736 B），pid 20664 创建 19:42:34 → 存活 58 秒崩。
+- 异常 `0xc0000005`，ExceptionAddress=`0x316f12487`（不是旧的 0x2e8942707），nparams=2，info=[0,0x10]；崩溃线程 13180，栈 `0xc81001060` 起 0x7fefa0（8.38MB）。
+- 同形：`0x316f12487` 在栈上出现 **9798 次**（每 0xA00 块 3 次，步长与 32792 完全一致）；CONTEXT 指纹一样（Rbx=Rip-0x17、Rcx=Rsp+0x70、R8=2、R9=0x40、R11=-1、Rsi=R14、R12=Rsi+0x10、EFlags=0x10206 含 RF）。**Dr0/Dr1/Dr2/Dr3/Dr6/Dr7 全为 0**，且本进程没注册 sso_veh → 说明异常分发递归与我们的 Dr0/VEH 无关。
+- 四次崩溃进程 uptime：17468→216s（12-14 19:46:17→19:49:52）、24784→15s、32792→93s、20664→59s；**都是启动后 1–4 分钟内**（登录/warmup 前后）——像启动期某个动作触发，不是随机时刻。
+- 新转储栈上模块分布：ntdll/combase/QQNT.dll/wrapper.node/initIpc_x64.node/UIAutomationCore.DLL/aiep_sbox.dll/shiply-pcqq.node/QQ.exe…；栈上有 QLogger weblog 行 `[I][2026-12-17 +8.0 19:43:23.706][20664, 13180][00000][weblog.xlog:0, ][electron][1797507803706][Main][QLogger][ipc-apis/initNTB…]`（崩前 9 秒该线程在 ipc-apis 初始化路径）。旧 32792 转储是 AudioFoundation 链（AudioRenderer_Handler…）→ 崩的线程/子系统每次不同。
+- 19:45:29 重新拉起 QQ（pid 18956）：`PASS [manual-map]` → warmup `49/49 members=43238 failed=0` → 19:47:04 仍存活、DB 最新消息距 now 1s。
+
+### 当前判断与下一步
+
+- 排除：注入时机（12-17 早先）、Dr0+sso_veh（本轮删除后崩溃照样复现）。
+- 待查：坏地址同一 boot session 内多个进程相同（0x2e8942707）、换 session 变（0x316f12487）；候选：QQNT.dll 自己注册的 VEH、UIAutomationCore、启动期某个 handler 对 AV 回 CONTINUE_EXECUTION。后续可在 hook DLL 加只读 first-chance 记录环取证。
+
+### 回滚
+
+`Copy-Item D:\SnowLuma\app\native\snowluma-win32-x64.dll.old-20261217-194227 D:\SnowLuma\app\native\snowluma-win32-x64.dll -Force` → 重启 QQ + 起采集。
