@@ -639,3 +639,10 @@ DLL 每次注入会在 `crash-guard.log` 开头写一行，便于任何时候回
 ### 回滚
 
 `Copy-Item D:\SnowLuma\app\native\snowluma-win32-x64.dll.old-20261217-194227 D:\SnowLuma\app\native\snowluma-win32-x64.dll -Force` → 重启 QQ + 起采集。
+
+### 补充线索（19:5x）：四份转储里都有豆包的 aiep_sbox.dll，最外层递归帧就在它里面
+
+- 转储模块表：17468/24784/32792/20664 **全部**加载了 `C:\Users\123\AppData\Local\Doubao\Application\app\sbox\x64\aiep_sbox.dll` + `aiep_ipc.dll`（豆包客户端沙箱模块，注入在 QQ 进程里）；当前存活的 QQ 18956 也加载着两者（160 个模块）。
+- 新转储 20664 最外层（最高地址、最早）递归帧的返回地址符号化：`aiep_sbox.dll+0x74de4 / +0x15c82 / +0xec8f / +0x1b4dd / +0x3497 / +0x13a11 / +0x5c19`，紧挨着第一个 EXCEPTION_RECORD（0xc817fa230：0xc0000005, addr=0x316f12487, nparams=2, info[1]=0x10）——说明崩溃线程在进入递归前正跑在 aiep_sbox 的代码里。
+- 线程栈最老一侧（栈顶）帧：QQ.exe（+0xf92bf/+0x1463ba/+0x17ed68…）→ kernel32 → ntdll → aiep_sbox；`aiep_sbox.dll` 文件大小 788,880 B，mtime 2026-12-15 19:18:20，导入表只有 `RaiseException / UnhandledExceptionFilter / SetUnhandledExceptionFilter`（没有 AddVectoredExceptionHandler）。
+- 假设：QQ 每次都是由豆包宿主进程树里的 PowerShell 启动（父进程是本工具），所以必被注入 aiep_sbox。下一步实验：从 explorer / 计划任务旁路拉起 QQ，检查模块表里 aiep_sbox.dll 是否消失，再观察是否还崩。
