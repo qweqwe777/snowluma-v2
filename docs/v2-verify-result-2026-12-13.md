@@ -571,3 +571,36 @@ DLL 每次注入会在 `crash-guard.log` 开头写一行，便于任何时候回
 
 - 发现 QQ 19:49 自重启实例（pid 27892）带进程保护：手动映射 `TLS 回调` 失败 → 回退 LoadLibraryW → `CreateRemoteThread`/`VirtualAllocEx` 均失败，`taskkill` 报 handle invalid，无法注入也无法结束
 - 08 点后日志单文件涨到 309 MB（TRACE 级），仅启动时归档 → 建议运行期轮转或默认 `info`
+
+## 2026-12-17 注入时机门控（v2.4.6 前置）
+
+### 背景与关键修正：12-15 的天两次 QQ 崩溃不是注入时机问题
+
+- 复核事件日志：12-14 19:49:43 pid 17468 崩在 `ntdll+0x79a64`；12-15 19:48:17 pid 24784 与 19:51:14 pid 32792 两条 WER 的「错误偏移」都是 `0x2e8942707`（模块 unknown）。
+- 解析 `QQ.exe.32792.dmp`（50,411,889 B）：
+  - 异常码 `0xc0000005`，`Rip=ntdll+0xa14c9`（`KiUserExceptionDispatcher+0x29`），`Rsp=0x182e001000` = 线程 19208 的栈底，栈区间 `0x182e001000..0x182e800000`（8,384,512 B）**用尽**；
+  - 栈上检出 **3273 个嵌套 CONTEXT**（步长 0xA00），3272 层的保存上下文完全一致：`Rip=0x2e8942707`（不在任何已加载模块）、`Dr0=wrapper+0x7816b0`（= `g_ssoTarget`）、`Dr7=0x401`、`EFlags=0x10206`（含 RF=0x10000）；
+  - 栈上同时有 3272 组 `RtlRaiseException` / `KiUserExceptionDispatcher` 帧。
+- 结论：真实形态是**异常分发递归导致栈溢出**——在坏地址 `0x2e8942707` 上抛了访问违例，之后异常链里某个环节把同一上下文反复丢回 `KiUserExceptionDispatcher`（等价于返回 `EXCEPTION_CONTINUE_EXECUTION` 重跑同一条指令），3272 层后栈穿。**与注入先后无关**（稳定实例 34572/27104 的注入时延分别是 ~3s 与 ~38s，刚好各占一头）。具体是哪个处理器在重入尚未确证（候选：`crash_guard_veh` 在 VEH 里 `longjmp`、`sso_veh` 的 Dr0+RF 路径、QQ 自身异常链），列为 P1 待查。
+
+### 注入前探测（已实现并部署）
+
+- `native/injector.c` 新增 `sl2_loader_initialized()` + `sl2_wait_loader_ready(pid, hProc, 10000, …)`：
+  - `NtQueryInformationProcess(ProcessBasicInformation)` 取 PEB → `PEB->Ldr (+0x18)` → 读 `Ldr.Initialized (+0x4)`，外加 `sl2_module_base_by_name(pid, L"kernel32.dll")` 非 0；
+  - 返回 1=就绪，0=等满 10s 仍为 0（`Ldr.Initialized=0 kernel32=0`），-1=目标已退出；
+  - `SL2_LoadModule`：`ready==1` 才走 `sl2_manual_map`；`ready==0` 跳过并直接回退 LoadLibraryW，health 记 `MAP_FALLBACK 加载器未就绪，跳过手动映射（…），直接 LoadLibraryW`；`ready<0` 直接抛错不注入；stderr 打 `[injector] preflight pid=… ready=… waitMs=…`。
+  - 读不到 PEB（`NtQueryInformationProcess` 失败）时按“未知→就绪”处理，保持旧行为不变。
+
+### 验证证据
+
+| 场景 | 结果 |
+|------|------|
+| `test/preflight_node.js` | `VERSION: 2.4.4` / 导出齐全 / `PIDS: [27104]` / `PREFLIGHT_OK` |
+| notepad 冒烟（正常，已就绪） | `[injector] preflight pid=16996 ready=1 waitMs=0 ok`；LOAD base64=8270708736、attach tick 落盘、beats 23→27、`UNLOAD=ok`、进程存活且心跳停止 |
+| 挂起态 notepad（模拟未就绪，pid 8112） | `preflight pid=8112 ready=0 waitMs=10000 等待 10000ms 仍未就绪(Ldr.Initialized=0 kernel32=0)` → 日志 `MAP_FALLBACK 加载器未就绪，跳过手动映射…直接 LoadLibraryW`，全程未进 `sl2_manual_map` |
+| 生产部署 | 新 `.node` 107,757 B sha256 `7778FAF30FBF4237823741ADD4087C1830153682BEE223F10EB04633772D3D2A`；旧文件改名 `snowluma-win32-x64.node.old-20261217-191147`；重启采集 19:11:44→19:11:51（约 7 秒） |
+| 生产验收 | 日志 `PID=27104 already has SnowLuma pipe; will reconnect`（`existing_pipe method="reconnect"`，无二次注入）、`login detected: PID=27104 UIN=1731603179`、`member warmup completed: groups=49/49 members=43235 failed=0`、`messages.db` 最新消息距 now 1s |
+
+### 回滚
+
+`Move-Item D:\SnowLuma\app\native\snowluma-win32-x64.node.old-20261217-191147 D:\SnowLuma\app\native\snowluma-win32-x64.node` → 重启采集（只重启采集不重启 QQ 走 reconnect）。

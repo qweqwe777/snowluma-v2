@@ -39,6 +39,17 @@
 - 输入：QQ 安装目录 + 版本号；输出：recv/send RVA、`sl2_locate.h` 补丁建议、VERCHECK 结论、拒绝/允许挂载的判定。
 - 验收：拿一个未适配的 QQ 版本跑一遍，10 分钟内给出「可迁移 / 需人工」结论，且失败时绝不产出可挂载 DLL。
 
+### 2.4 注入时机门控（已完成 2026-12-17，v2.4.6 前置）
+
+- `native/injector.c` 注入前先探测目标进程加载器是否就绪（`PEB->Ldr->Initialized` + `kernel32.dll` 在模块链里，最多等 10s）：就绪才走手动映射；超时未就绪跳过手动映射直接回退 LoadLibraryW 并记 `MAP_FALLBACK`。
+- 验收：notepad 靶子 `ready=1` 手动映射+unload 通过；挂起态 notepad（`Ldr.Initialized=0 kernel32=0`）`ready=0` 走回退不进手动映射；生产部署后采集约 7 秒恢复（`reconnect`，无二次注入），warmup 49/49 failed=0。详见 `v2-verify-result-2026-12-13.md` 2026-12-17 段。
+
+### 2.5 异常分发递归导致栈溢出（12-15 QQ 崩溃根因，待查）
+
+- minidump 证据（`QQ.exe.32792.dmp`）：`0xc0000005` 在坏地址 `0x2e8942707` → 栈上 3272 层嵌套 CONTEXT（每层 `Rip=0x2e8942707`、`Dr0=wrapper+0x7816b0`、`Dr7=0x401`、`EFlags` 含 RF）→ 8.38 MB 栈耗尽。**不是注入时机问题**。
+- 下一步：确认异常链里哪个环节对这条 AV 返回了 `EXCEPTION_CONTINUE_EXECUTION`（候选：`crash_guard_veh` 在 VEH 内 `longjmp`、`sso_veh` 的 Dr0+RF 路径、QQ 自身异常链），并查清 `0x2e8942707` 这个跳转目标的来源；修复思路：VEH 内不做 `longjmp` / 只对真实 `#DB` 且 `Rip==g_ssoTarget` 时置 RF，否则一律 `CONTINUE_SEARCH`。
+- 验收：连续 N 次注入 + 登录 + warmup 无栈溢出；或崩溃转储不再出现 `KiUserExceptionDispatcher` 递归特征。
+
 ## 3. P2（1–2 个月，能力边界）
 
 1. **健康状态机**：`PASS / DEGRADED / FAILED / UNKNOWN` 四态定义与落盘，UNKNOWN 不再含糊（初始化中 / 已卸载 / 未注入 要能区分）。
@@ -59,7 +70,7 @@
 |------|------|------|
 | 2.4.4 | 手动映射注入器、unload 真实实现、健康校验、在线更新接入 | ✅ 生产 |
 | 2.4.5 | 更新闭环 + unload 演练版（仅版本号变化，用于验证升级/回滚链路） | 2026-12-14 21:00 演练 |
-| 2.4.6 | JS 层全量联调（隔离测试号）+ CI + 迁移脚本 | 计划中 |
+| 2.4.6 | JS 层全量联调（隔离测试号）+ CI + 迁移脚本；已并入「注入时机门控」（2026-12-17 上线生产） | 进行中 |
 | 2.5.x | 健康状态机、多账号、OneBot 覆盖补齐 | 待定 |
 
 > 原本 README 里把「JS 层联调」写作 2.4.5，此处保持一致；工程化脚本（P0-3/P0-4）不单独占版本号。

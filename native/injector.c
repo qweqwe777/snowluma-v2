@@ -489,6 +489,56 @@ static uint64_t sl2_module_base_by_name(DWORD pid, const wchar_t* baseName) {
     return base;
 }
 
+/* ---------- 注入时机门控（v2.4.6） ----------
+ * 2026-12-14 19:57 实测：QQ 刚被 CreateProcess 出来时目标进程还没加载 kernel32.dll，
+ * 这时手动映射会直接失败（"目标进程未加载 KERNEL32.DLL"）再回退 LoadLibraryW。
+ * 注入前先轮询探测目标是否「加载器已初始化」：PEB->Ldr->Initialized == 1 且
+ * kernel32.dll 已出现在模块链里；只有就绪才走手动映射，超时（10s）未就绪就
+ * 跳过手动映射直接 LoadLibraryW，避免对着半初始化的进程做组图和 TLS 回调。
+ */
+typedef LONG (NTAPI *sl2_ntqip_t)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+
+static int sl2_loader_initialized(HANDLE hProc) {
+    static sl2_ntqip_t pNtQIP = NULL;
+    static int resolved = 0;
+    if (!resolved) {
+        HMODULE hNt = GetModuleHandleW(L"ntdll.dll");
+        if (hNt) pNtQIP = (sl2_ntqip_t)(uintptr_t)GetProcAddress(hNt, "NtQueryInformationProcess");
+        resolved = 1;
+    }
+    if (!pNtQIP) return -1;
+    struct { void* ExitStatus; unsigned char* PebBaseAddress; void* AffinityMask; void* BasePriority; void* UniqueProcessId; void* ParentProcessId; } pbi;
+    memset(&pbi, 0, sizeof(pbi));
+    ULONG retLen = 0;
+    if (pNtQIP(hProc, 0 /* ProcessBasicInformation */, &pbi, sizeof(pbi), &retLen) != 0 || !pbi.PebBaseAddress) return -1;
+    uint64_t ldr = 0;
+    if (!ReadProcessMemory(hProc, (LPCVOID)(pbi.PebBaseAddress + 0x18), &ldr, sizeof(ldr), NULL) || !ldr) return 0;
+    unsigned char init = 0;
+    if (!ReadProcessMemory(hProc, (LPCVOID)(uintptr_t)(ldr + 4), &init, 1, NULL)) return -1;
+    return init ? 1 : 0;
+}
+
+/* 返回 1=就绪（可手动映射） 0=超时未就绪（跳过手动映射） -1=目标已退出/不可用 */
+static int sl2_wait_loader_ready(DWORD pid, HANDLE hProc, int timeoutMs, char* why, size_t whysz) {
+    DWORD t0 = GetTickCount();
+    int state = -1;
+    int k32 = 0;
+    for (;;) {
+        DWORD code = 0;
+        if (GetExitCodeProcess(hProc, &code) && code != STILL_ACTIVE) {
+            _snprintf(why, whysz, "目标进程已退出(code=%lu)", code);
+            return -1;
+        }
+        state = sl2_loader_initialized(hProc);
+        k32 = sl2_module_base_by_name(pid, L"kernel32.dll") != 0;
+        if (k32 && state != 0) return 1;   /* state==-1（读不到 PEB）时退回旧行为 */
+        if (GetTickCount() - t0 >= (DWORD)timeoutMs) break;
+        Sleep(100);
+    }
+    _snprintf(why, whysz, "等待 %dms 仍未就绪(Ldr.Initialized=%d kernel32=%d)", timeoutMs, state, k32);
+    return 0;
+}
+
 static napi_value SL2_LoadModule(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value args[2];
@@ -520,18 +570,37 @@ static napi_value SL2_LoadModule(napi_env env, napi_callback_info info) {
     int manual = 0;
     char err[192] = { 0 };
 
-    /* ① 先试手动映射（不走 PEB 模块链） */
+    /* ⓪ 注入时机门控：先等目标进程加载器初始化完 */
+    int ready = 0;
     {
+        DWORD tw = GetTickCount();
+        ready = sl2_wait_loader_ready(pid, hProc, 10000, err, sizeof(err));
+        fprintf(stderr, "[injector] preflight pid=%lu ready=%d waitMs=%lu %s\n",
+                (unsigned long)pid, ready, (unsigned long)(GetTickCount() - tw), ready == 1 ? "ok" : err);
+        if (ready < 0) {
+            CloseHandle(hProc); free(dllPath);
+            char msg[256];
+            _snprintf(msg, sizeof(msg), "注入前探测失败：%s", err);
+            napi_throw_error(env, NULL, msg);
+            return NULL;
+        }
+    }
+
+    /* ① 就绪才试手动映射（不走 PEB 模块链） */
+    if (ready == 1) {
         char narrow[MAX_PATH * 2] = { 0 };
         WideCharToMultiByte(CP_UTF8, 0, dllPath, -1, narrow, sizeof(narrow), NULL, NULL);
         mappedBase = sl2_manual_map(hProc, pid, narrow, err, sizeof(err));
         if (mappedBase) manual = 1;
     }
 
-    /* ② 失败则回退 LoadLibraryW——宁可被看见，也别注不进去 */
+    /* ② 失败/未就绪则回退 LoadLibraryW——宁可被看见，也别注不进去 */
     if (!mappedBase) {
         char msg[256];
-        _snprintf(msg, sizeof(msg), "MAP_FALLBACK 手动映射失败(%s)，回退 LoadLibraryW", err);
+        if (ready == 1)
+            _snprintf(msg, sizeof(msg), "MAP_FALLBACK 手动映射失败(%s)，回退 LoadLibraryW", err);
+        else
+            _snprintf(msg, sizeof(msg), "MAP_FALLBACK 加载器未就绪，跳过手动映射（%s），直接 LoadLibraryW", err);
         sl2_health_log(pid, "MAP_FALLBACK", msg);
 
         LPVOID remote = VirtualAllocEx(hProc, NULL, pathBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
