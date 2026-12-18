@@ -646,3 +646,9 @@ DLL 每次注入会在 `crash-guard.log` 开头写一行，便于任何时候回
 - 新转储 20664 最外层（最高地址、最早）递归帧的返回地址符号化：`aiep_sbox.dll+0x74de4 / +0x15c82 / +0xec8f / +0x1b4dd / +0x3497 / +0x13a11 / +0x5c19`，紧挨着第一个 EXCEPTION_RECORD（0xc817fa230：0xc0000005, addr=0x316f12487, nparams=2, info[1]=0x10）——说明崩溃线程在进入递归前正跑在 aiep_sbox 的代码里。
 - 线程栈最老一侧（栈顶）帧：QQ.exe（+0xf92bf/+0x1463ba/+0x17ed68…）→ kernel32 → ntdll → aiep_sbox；`aiep_sbox.dll` 文件大小 788,880 B，mtime 2026-12-15 19:18:20，导入表只有 `RaiseException / UnhandledExceptionFilter / SetUnhandledExceptionFilter`（没有 AddVectoredExceptionHandler）。
 - 假设：QQ 每次都是由豆包宿主进程树里的 PowerShell 启动（父进程是本工具），所以必被注入 aiep_sbox。下一步实验：从 explorer / 计划任务旁路拉起 QQ，检查模块表里 aiep_sbox.dll 是否消失，再观察是否还崩。
+
+### 12-18 19:03 又一次同款崩溃（第 5 次，55 秒）
+
+- 19:02:46 启动 QQ（pid 25252）→ 19:03:10 注入 PASS、warmup 49/49 failed=0（19:03:29）→ **19:04:05 崩溃**（存活 55 秒），新转储 `C:\Users\123\AppData\Local\CrashDumps\QQ.exe.25252.dmp`（48,636,074 B）。
+- 加上 12-14 17468(216s)、12-15 24784(15s)/32792(93s)、12-17 20664(58s)，五次崩溃的存活时长全部落在 15–216 秒，仍集中在上电后一分钟左右。
+- 19:05:06 重启 QQ（pid 22964）→ 19:05:28 注入 PASS → 19:05:52 warmup 49/49 members=43241 failed=0 → 19:07:16 仍存活、DB 最新消息距 now 9 秒、近 3 分钟 17 条。**同一二进制、同一环境，第二次拉起就稳**——进一步指向启动期一次性竞态，而不是确定性缺陷。
