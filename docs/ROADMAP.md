@@ -55,6 +55,8 @@
 - **12-20 旁路实验：aiep_sbox 假设被否证**。notepad 对照：豆包 shell 直接起 → 注入 `aiep_sbox.dll/aiep_ipc.dll`；WMI `Win32_Process.Create` 起（不在豆包进程树）→ 无 aiep 模块 ⇒ 注入=豆包子进程树范围。而 12840 转储 164 模块**无 aiep 仍同形崩溃**（0xc0000005 addr=0x316f12487 info=[0,0x10] 栈上 3252 条嵌套记录 Dr0/Dr7=0），现役 QQ 26260（无 aiep）已稳定 >24h ⇒ 非元凶。另：0x316f12487 在 12-17/18/19 三份转储为同一值（12-14/15 为 0x2e8942707）。
 - **12-20 v2.6.1 取证版上线**：hook DLL 加只读 first-chance VEH 记录环（前 40 条明细→ test\first-chance.log，之后每 256 条累计；纯记录、CONTINUE_SEARCH）。5 次拉起 4 稳 1 崩，第 5 次（pid 25272）抓到第一现场（tid=12336）：先一条 0xe06d7363 C++ 异常，随即 0xc0000005 rip=0x1DA182807 info=[0,0x10]，rsp 0xCE30BFC120，rbx=RIP-0x17，rcx=rsp+0x70，r8=0x29DE2D1FD80，r9=1；此后同条异常重入 3072+ 次、每次 rsp-0xA00。**坏 RIP 每会话随机**（0x1DA182807 / 0x316f12487 / 0x2e8942707），非固定值。新转储 QQ.exe.25272.dmp；生产已 23084 恢复 PASS。
 - 下一步：在 VEH 里加 VirtualQuery(RIP) 记录该地址的内存属性/AllocationBase（判断是 heap/JIT 还是 image），并追 0x1DA182807 这类地址的生成来源；QQNT.dll 注册的 VEH 仍未排除。
+- **12-20 第 8 次崩溃（pid 23084，11:28:28 启动、14:29:07 崩，存活约 3 小时）**：转储 `QQ.exe.23084.dmp`（49,729,406 B），first-chance 记录环同形（tid=60864，0xc0000005，erAddr=0x1DA182807）。**修正此前「坏 RIP 每会话随机」的判断**：`0x1DA182807` 在 25272 与 23084 两个不同进程里相同 —— 应为按机器/开机或 QQ 运行环境固定，而非每次进程随机（12-17~19 的 0x316f12487、12-14~15 的 0x2e8942707 应是别次开机/环境的取值）。
+- **12-20 14:29–20:02 采集停摆 5.5h 的教训**：崩后无人拉起 QQ；14:43–18:41 有个旧版 QQ 9.9.33（D:\qq，pid 62348）混进来，SnowLuma 一直 OpenProcess gle=5 注入不了、qq-guard 报 INCOMPATIBLE；watchdog 每 15 分钟重启 SnowLuma 共 9 次。已在 watchdog.ps1 新增 §7.5「QQ 崩溃自愈」：QQ.exe 不在 ≥2 分钟 → 自动拉起钉住版 9.9.38-55173（3 分钟冷却、1 小时最多 6 次，超限告警）；20:02 已手动拉起 64904（hook loadlibrary PASS，3001 恢复）。
 - 验收：连续 N 次注入 + 登录 + warmup 无栈溢出；或崩溃转储不再出现 `KiUserExceptionDispatcher` 递归特征。
 
 ## 3. P2（1–2 个月，能力边界）
