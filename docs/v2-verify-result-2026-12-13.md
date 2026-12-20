@@ -678,3 +678,24 @@ DLL 每次注入会在 `crash-guard.log` 开头写一行，便于任何时候回
 
 - 私聊未在本次回补范围（好友 roster 未加载，friendsLoaded=false；get_friend_msg_history 可用但需好友列表）。
 - 后续可把本脚本挂进「采集恢复后自动补档」流程：以 DB 最后一条消息时间为 GAP_START 自动触发。
+
+## 2026-12-20 aiep_sbox 旁路实验：假设被否证（第 6 次崩溃也不带 aiep）
+
+### 对照实验（notepad 靶子，只读观察模块表）
+
+- 从豆包 shell 直接 `Start-Process notepad.exe`（pid 27284）→ 模块表含 `aiep_sbox.dll` + `aiep_ipc.dll`。
+- 经 WMI `Win32_Process.Create('notepad.exe')`（pid 22892，父进程 WmiPrvSE，不在豆包进程树）→ 模块表**无任何 aiep 模块**。
+- ⇒ `aiep_sbox.dll` 的注入范围 = 豆包 shell 的子进程树；绕开进程树即可不注入。
+
+### 已经自然发生的两组对照
+
+- **现役 QQ 26260**（12-19 10:48:32 起，模块 177 个）**无 aiep_sbox / aiep_ipc**，至 12-20 10:57 已稳定运行 >24 小时。
+- 但 **QQ 12840**（12-19 10:47:44 起，10:48:06 崩，存活 22 秒）模块表 164 个、**同样无 aiep 模块**，照样崩溃。转储 `QQ.exe.12840.dmp`：0xc0000005、ExceptionAddress=`0x316f12487`、info=[0(read), 0x10]、栈上 3252 条 0xc0000005 嵌套记录、Dr0/Dr7=0 —— 与有 aiep 的 20664/25252 **完全同形**。
+- 三份转储（20664 / 12840 / 25252）栈内 EXCEPTION_RECORD 字段逐项相同：`code=0xc0000005, addr=0x316f12487, nparams=2, info0=0(read), info1=0x10`。⇒ `0x316f12487` 在 12-17/18/19 三次崩溃里是同一个值（12-14/15 三次为 0x2e8942707）。
+
+### 结论
+
+- `aiep_sbox.dll` 不是崩溃的必要条件（无它照样崩），之前「最外层递归帧落在 aiep_sbox 里」只是相关非因果（崩溃线程当时恰好跑在它的代码上）。
+- 与「是否从豆包 shell 启动」也无关。
+- 仍成立的规律：崩溃只发生在 QQ 启动后 15–216 秒；同一进程启动两次通常第二次就稳。
+- 下一步：查 0x316f12487 的来源（哪条代码路径把 RIP 指过去 / 读 [0x10]）；或在 hook DLL 加只读 first-chance 记录环取证。

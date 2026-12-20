@@ -51,7 +51,9 @@
 - 防御性修复：hook DLL **v2.6.0** 删掉 Dr0+VEH（`sso_arm_thread/sso_arm_all/sso_veh/sso_watcher`），this 改由 MinHook sendhook detour 首抓（部署后首条即 `sendhook: this=…`）；**反证**：部署后 19:43:32 QQ 再次崩溃（新转储 `QQ.exe.20664.dmp`，`RIP=0x316f12487`，同样 ~9800 层，**Dr0~Dr7 全 0**）→ 与 Dr0/VEH 无关。四次崩溃进程 uptime 15–216 秒，都在启动后 1–4 分钟内。
 - **新线索（12-17 19:5x）**：四份崩溃转储（17468/24784/32792/20664）的模块表里都有豆包客户端的 `aiep_sbox.dll` + `aiep_ipc.dll`（`C:\Users\123\AppData\Local\Doubao\Application\app\sbox\x64\`，被注入进 QQ 进程；当前存活的 QQ 18956 也加载着）；新转储最外层（最早）的递归帧落在 `aiep_sbox.dll`（+0x74de4/+0x15c82/+0xec8f/+0x1b4dd/+0x3497/+0x13a11/+0x5c19），紧邻首个 EXCEPTION_RECORD。该 dll 只导入 `RaiseException/SetUnhandledExceptionFilter/UnhandledExceptionFilter`（无 `AddVectoredExceptionHandler`）。→ 下一实验：从 explorer 旁路拉起 QQ（不在豆包进程树内）看 `aiep_sbox.dll` 是否还被注入、崩溃是否复现。
 - 12-18 19:04 又崩一次（pid 25252，存活 55s，转储 `QQ.exe.25252.dmp`）→ 五次崩溃存活 15–216s；同环境第二次拉起即稳定。
-- 下一步：查 QQNT.dll / aiep_sbox 注册的 VEH / UIAutomationCore 等（新转储栈上模块 `QQNT/UIAutomationCore/initIpc_x64.node/aiep_sbox/…`，旧转储是 AudioFoundation 链，崩的线程每次不同）；可在 hook DLL 加 first-chance 记录环做取证。
+- 12-19 10:48 又崩一次（pid 12840，存活 22s，转储 `QQ.exe.12840.dmp`）→ 六次。
+- **12-20 旁路实验：aiep_sbox 假设被否证**。notepad 对照：豆包 shell 直接起 → 注入 `aiep_sbox.dll/aiep_ipc.dll`；WMI `Win32_Process.Create` 起（不在豆包进程树）→ 无 aiep 模块 ⇒ 注入=豆包子进程树范围。而 12840 转储 164 模块**无 aiep 仍同形崩溃**（0xc0000005 addr=0x316f12487 info=[0,0x10] 栈上 3252 条嵌套记录 Dr0/Dr7=0），现役 QQ 26260（无 aiep）已稳定 >24h ⇒ 非元凶。另：0x316f12487 在 12-17/18/19 三份转储为同一值（12-14/15 为 0x2e8942707）。
+- 下一步：查 0x316f12487 的来源（哪条路径把 RIP 指过去/读 [0x10]）；在 hook DLL 加只读 first-chance 记录环做取证；QQNT.dll 注册的 VEH 仍未排除。
 - 验收：连续 N 次注入 + 登录 + warmup 无栈溢出；或崩溃转储不再出现 `KiUserExceptionDispatcher` 递归特征。
 
 ## 3. P2（1–2 个月，能力边界）
