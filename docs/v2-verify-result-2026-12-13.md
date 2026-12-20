@@ -699,3 +699,35 @@ DLL 每次注入会在 `crash-guard.log` 开头写一行，便于任何时候回
 - 与「是否从豆包 shell 启动」也无关。
 - 仍成立的规律：崩溃只发生在 QQ 启动后 15–216 秒；同一进程启动两次通常第二次就稳。
 - 下一步：查 0x316f12487 的来源（哪条代码路径把 RIP 指过去 / 读 [0x10]）；或在 hook DLL 加只读 first-chance 记录环取证。
+
+## 2026-12-20 11:12–11:29 v2.6.1（first-chance 异常记录环）部署 + 抓到第 7 次崩溃第一现场
+
+### 改动
+
+- `native/hook_dll/qq_hook_v2.c` 升 v2.6.1：新增 `exc_log_veh`（AddVectoredExceptionHandler(1) 仅记录、一律 CONTINUE_SEARCH，不动 Context/Dr/不 malloc）——前 40 次 first-chance 异常写 `test\first-chance.log`（含 tid/code/erAddr/rip/info/rsp/rbp/rax..r9 + 栈顶 8 个 qword），之后每 256 次记一条累计。
+- 编译产物 170,424 B，sha256 `DAB037AE615B7AE38256BB941E25486BB2587584DB855278C85B239CE770A324`；旧 DLL 备份 `snowluma-win32-x64.dll.old-20261220-111245`。
+- 部署后每次注入都看到 `---- first-chance VEH ring installed (v2.6.1) ----`；正常运行会记录到偶发 `0xe06d7363`（C++ 异常，良性）。
+
+### 5 次拉起（12-20）：4 次稳，第 5 次（pid 25272）崩
+
+- 8408（11:12:49）、26104（11:16:33）、4264（11:19:39）、1800（11:21:46）都稳定越过 230s 窗口（1800 仍带 aiep_sbox.dll，161 模块）。
+- **25272（11:27:06）→ 11:28:01 崩**（存活 ~55s），转储 `QQ.exe.25272.dmp`（49,571,017 B），ticket 线程 tid=12336 栈 0xCE30401000/0x7ff000，`0x1DA182807` 出现 9903 次。
+
+### first-chance 第一现场（tid=12336）
+
+```
+EXC #4 tid=12336 0xe06d7363 (C++ 异常)
+EXC #5 tid=12336 code=0xc0000005 erAddr=rip=0x1DA182807 info=[0(read),0x10]
+       rsp=0xCE30BFC120 rbp=0 rbx=0x1DA1827F0 rcx=0xCE30BFC190
+       rdx=0x29DF03267A0 r8=0x29DE2D1FD80 r9=1
+EXC #6..#3072+ 同一条，rsp 每次 -0xA00（同形重入）
+栈顶: [0]=0 [1]=0x29DE2AF0BD0 [2]=0xCE303AB000 [3]=0x29DE2AF0BC0 [4]=ntdll+0x1813F0 [5]=ntdll+0x79B5C
+```
+
+### 新结论
+
+- **坏 RIP 是每会话随机的**：12-20 这次 0x1DA182807，12-17/18/19 是 0x316f12487，12-14/15 是 0x2e8942707 —— 不是固定常量。
+- 第一现场前一条（EXC #4）是同线程一条 C++ 异常（0xe06d7363），紧接着就是 AV；另一线程（19756）另有 3 条良性 C++ 异常。
+- EXC #5 寄存器：rbx=RIP-0x17、rcx=rsp+0x70 与旧转储一致；但 r8/r9 与旧 dump（r8=2, r9=0x40）不同 → r8=0x29DE2D1FD80, r9=1，说明部分寄存器是随上下文变化的。
+- 该地址不在 dump 的 memory list 里（无法静态看它的内容）。
+- 生产已恢复：23084（11:28:28 起）注入 PASS（manual-map）、warmup 49/49 43247、DB 实时（11:29 查最新消息 3s 前）。

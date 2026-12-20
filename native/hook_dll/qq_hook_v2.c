@@ -1,4 +1,4 @@
-/* qq_hook_v2 —— SnowLuma v2 hook DLL（生产版本 v2.6.0）
+/* qq_hook_v2 —— SnowLuma v2 hook DLL（生产版本 v2.6.1）
  *
  * 在 QQ 主进程内提供：
  *   1. 双命名管道服务器：\\.\pipe\mojo.<pid>.control / .recv（对齐官方 mojo 命名）
@@ -11,7 +11,8 @@
  *      v2.6.0 起不再用 Dr0 硬件断点 + VEH 抓 this（ROADMAP 2.5 防御性修复，注释见 sso_init 上方）
  *   6. 版本自检（vercheck_log）：运行期 hook RVA 写 crash-guard.log；
  *      发包入口未命中特征时拒绝盲挂（宁可不挂，也不把 QQ 打崩）
- *   7. 注入健康校验（health_mark）：recv+send 均就绪才置
+ *   7. v2.6.1：first-chance 异常记录环（exc_log_veh，只读只记，见 DllMain 上方）
+ *   8. 注入健康校验（health_mark）：recv+send 均就绪才置
  *      Local\SnowLumaV2Health_<pid>，供注入器判定 PASS/FAIL/UNKNOWN
  *
  * 已知短板：uin 仍读 D:\SnowLuma-v2\test\uin.txt（9.9.38 的单例 getter 已不可用）。
@@ -1679,12 +1680,82 @@ static void init_hook(void) {
     }
 }
 
+/* ---------------- v2.6.1：first-chance 异常记录环（ROADMAP 2.5 取证） ----------------
+ * 只观察不干预：VEH 只把前 40 次 first-chance 异常写进 test\first-chance.log
+ * （之后每 256 次记一条累计），一律返回 EXCEPTION_CONTINUE_SEARCH；
+ * 不注册 Dr0、不改 Context、不 longjmp、不 malloc。
+ * 目的：下次启动窗口内再崩时，能看到第一现场（谁抛出 0xc0000005@0x316f12487、
+ * 当时的栈顶返回地址、异常是否反复重入）。
+ */
+#define EXCLOG_MAX_DETAIL 40
+#define EXCLOG_FILE "D:\\SnowLuma-v2\\test\\first-chance.log"
+static volatile LONG g_excLogSeq = 0;
+
+static void exc_log_line(const char* s) {
+    HANDLE f = CreateFileA(EXCLOG_FILE, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD w;
+    WriteFile(f, s, (DWORD)strlen(s), &w, NULL);
+    CloseHandle(f);
+}
+
+static LONG CALLBACK exc_log_veh(EXCEPTION_POINTERS* ep) {
+    LONG seq = InterlockedIncrement(&g_excLogSeq);
+    if (seq > EXCLOG_MAX_DETAIL && (seq & 255) != 0) return EXCEPTION_CONTINUE_SEARCH;
+    EXCEPTION_RECORD* er = ep->ExceptionRecord;
+    CONTEXT* c = ep->ContextRecord;
+    char b[720];
+    int n = 0;
+    if (seq <= EXCLOG_MAX_DETAIL) {
+        unsigned long long i0 = 0, i1 = 0;
+        if (er->NumberParameters >= 1) i0 = (unsigned long long)er->ExceptionInformation[0];
+        if (er->NumberParameters >= 2) i1 = (unsigned long long)er->ExceptionInformation[1];
+        n = _snprintf(b, sizeof(b),
+            "EXC #%ld tid=%lu code=0x%08lx erAddr=%p rip=%p info=[%llu,0x%llx] rsp=%p rbp=%p rax=%p rbx=%p rcx=%p rdx=%p r8=%p r9=%p\r\n",
+            seq, (unsigned long)GetCurrentThreadId(), (unsigned long)er->ExceptionCode, er->ExceptionAddress,
+            (void*)c->Rip, i0, i1, (void*)c->Rsp, (void*)c->Rbp, (void*)c->Rax, (void*)c->Rbx,
+            (void*)c->Rcx, (void*)c->Rdx, (void*)c->R8, (void*)c->R9);
+        if (n > 0) exc_log_line(b);
+        /* 栈顶 8 个 qword（VirtualQuery 确认整段可读，避免二次 AV） */
+        {
+            uintptr_t sp = (uintptr_t)c->Rsp;
+            MEMORY_BASIC_INFORMATION mbi;
+            if (sp && VirtualQuery((void*)sp, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT &&
+                !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+                uintptr_t off = sp - (uintptr_t)mbi.BaseAddress;
+                if (off + 64 <= mbi.RegionSize) {
+                    unsigned long long* q = (unsigned long long*)sp;
+                    n = _snprintf(b, sizeof(b), "   stack: %p %p %p %p %p %p %p %p\r\n",
+                        (void*)q[0], (void*)q[1], (void*)q[2], (void*)q[3],
+                        (void*)q[4], (void*)q[5], (void*)q[6], (void*)q[7]);
+                    if (n > 0) exc_log_line(b);
+                }
+            }
+        }
+    } else {
+        n = _snprintf(b, sizeof(b), "EXC #%ld tid=%lu code=0x%08lx erAddr=%p (cumulative)\r\n",
+            seq, (unsigned long)GetCurrentThreadId(), (unsigned long)er->ExceptionCode, er->ExceptionAddress);
+        if (n > 0) exc_log_line(b);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void exc_log_install(void) {
+    static LONG done = 0;
+    if (InterlockedCompareExchange(&done, 1, 0) == 0) {
+        AddVectoredExceptionHandler(1, exc_log_veh);
+        exc_log_line("---- first-chance VEH ring installed (v2.6.1) ----\r\n");
+    }
+}
+
 /* ---------------- 入口 ---------------- */
 BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reason, LPVOID reserved) {
     (void)hInst; (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hInst);
         crash_guard_install();   /* 第一件事：装崩溃护栏 */
+        exc_log_install();       /* v2.6.1：first-chance 只读记录环 */
         g_qqPid = GetCurrentProcessId();
         InterlockedExchange(&g_running, 1);
         g_ctrlThread = CreateThread(NULL, 0, control_thread, NULL, 0, NULL);

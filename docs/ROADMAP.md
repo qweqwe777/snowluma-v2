@@ -53,7 +53,8 @@
 - 12-18 19:04 又崩一次（pid 25252，存活 55s，转储 `QQ.exe.25252.dmp`）→ 五次崩溃存活 15–216s；同环境第二次拉起即稳定。
 - 12-19 10:48 又崩一次（pid 12840，存活 22s，转储 `QQ.exe.12840.dmp`）→ 六次。
 - **12-20 旁路实验：aiep_sbox 假设被否证**。notepad 对照：豆包 shell 直接起 → 注入 `aiep_sbox.dll/aiep_ipc.dll`；WMI `Win32_Process.Create` 起（不在豆包进程树）→ 无 aiep 模块 ⇒ 注入=豆包子进程树范围。而 12840 转储 164 模块**无 aiep 仍同形崩溃**（0xc0000005 addr=0x316f12487 info=[0,0x10] 栈上 3252 条嵌套记录 Dr0/Dr7=0），现役 QQ 26260（无 aiep）已稳定 >24h ⇒ 非元凶。另：0x316f12487 在 12-17/18/19 三份转储为同一值（12-14/15 为 0x2e8942707）。
-- 下一步：查 0x316f12487 的来源（哪条路径把 RIP 指过去/读 [0x10]）；在 hook DLL 加只读 first-chance 记录环做取证；QQNT.dll 注册的 VEH 仍未排除。
+- **12-20 v2.6.1 取证版上线**：hook DLL 加只读 first-chance VEH 记录环（前 40 条明细→ test\first-chance.log，之后每 256 条累计；纯记录、CONTINUE_SEARCH）。5 次拉起 4 稳 1 崩，第 5 次（pid 25272）抓到第一现场（tid=12336）：先一条 0xe06d7363 C++ 异常，随即 0xc0000005 rip=0x1DA182807 info=[0,0x10]，rsp 0xCE30BFC120，rbx=RIP-0x17，rcx=rsp+0x70，r8=0x29DE2D1FD80，r9=1；此后同条异常重入 3072+ 次、每次 rsp-0xA00。**坏 RIP 每会话随机**（0x1DA182807 / 0x316f12487 / 0x2e8942707），非固定值。新转储 QQ.exe.25272.dmp；生产已 23084 恢复 PASS。
+- 下一步：在 VEH 里加 VirtualQuery(RIP) 记录该地址的内存属性/AllocationBase（判断是 heap/JIT 还是 image），并追 0x1DA182807 这类地址的生成来源；QQNT.dll 注册的 VEH 仍未排除。
 - 验收：连续 N 次注入 + 登录 + warmup 无栈溢出；或崩溃转储不再出现 `KiUserExceptionDispatcher` 递归特征。
 
 ## 3. P2（1–2 个月，能力边界）
